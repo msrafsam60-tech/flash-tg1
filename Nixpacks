@@ -1,0 +1,6 @@
+# Railway / Nixpacks: ffmpeg (HD merge + MP3) আর nodejs (YouTube JS challenge) দুটোই লাগবে
+[phases.setup]
+nixPkgs = ["...", "ffmpeg", "nodejs_20"]
+
+[start]
+cmd = "python bot.py"
