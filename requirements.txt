@@ -1,2 +1,5 @@
-python-telegram-bot==22.8
-schedule==1.2.2
+aiogram>=3.22
+yt-dlp[default]
+deno
+aiohttp
+python-dotenv
