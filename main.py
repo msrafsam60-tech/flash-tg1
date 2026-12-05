@@ -14,20 +14,25 @@ Optional env: BOT_TOKEN, OWNER_ID / OWNER_ID2 / OWNER_IDS (comma separated), DEV
 """
 import asyncio, csv, html, importlib, importlib.util, io, logging, os, re, secrets, shutil, sqlite3
 import subprocess, sys, tempfile, time
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
 
 # ============================================================================
 #                              ★  CONFIG  ★
 #   এখানে সরাসরি বসিয়ে দিন — আলাদা .env বা Variables না দিলেও চলবে।
 # ============================================================================
 BOT_TOKEN_INLINE = "9078479426:AAFVes54xsH2n9nUpoMJY65_6Kzdza8yGs4"                 # যেমন: "123456:ABC-DEF..."
-OWNER_IDS_INLINE = [6753121703,8639874063]                 # যেমন: [123456789, 987654321]   ← মালিকদের Telegram numeric ID
+OWNER_IDS_INLINE = [8639874063,6753121703]                 # যেমন: [123456789, 987654321]   ← মালিকদের Telegram numeric ID
 DEV_CONTACT_INLINE = "@Rafsanvai0"
 PROXY_INLINE = ""                     # optional, যেমন "http://user:pass@host:port" (YouTube/IG datacenter-IP block এড়াতে)
 COBALT_API_INLINE = ""                # optional fallback downloader (self-hosted cobalt API url)
 COBALT_KEY_INLINE = ""
 IG_API_INLINE = ""                    # আপনার PHP Instagram API-র লিংক, যেমন "https://yourdomain.com/reel.php"
 IG_API_KEY_INLINE = ""                # PHP ফাইলের API_KEY যদি সেট করা থাকে (না থাকলে খালি রাখুন)
+
+# 🌐 জেনারেল ভিডিও ডাউনলোড API (YouTube + Instagram উভয়ের জন্য ব্যবহার হয়, yt-dlp-এর আগে প্রথমে চেষ্টা হবে)
+# এটা একটা GET এন্ডপয়েন্ট যার শেষে ?url=<ভিডিও লিংক> বসিয়ে কল করা হয়।
+GENERIC_API_INLINE = "https://r-gengpt-api.vercel.app/api/video/download?url="
+GENERIC_API_KEY_INLINE = ""           # এই API-তে Key লাগলে এখানে বসান (না লাগলে খালি রাখুন)
 # ============================================================================
 
 try:
@@ -117,6 +122,8 @@ COBALT_KEY = (os.environ.get("COBALT_API_KEY", "") or COBALT_KEY_INLINE).strip()
 LOCAL_API = os.environ.get("LOCAL_BOT_API", "").strip()
 IG_API = (os.environ.get("IG_API_URL", "") or IG_API_INLINE).strip()
 IG_API_KEY = (os.environ.get("IG_API_KEY", "") or IG_API_KEY_INLINE).strip()
+GENERIC_API = (os.environ.get("GENERIC_API_URL", "") or GENERIC_API_INLINE).strip()
+GENERIC_API_KEY = (os.environ.get("GENERIC_API_KEY", "") or GENERIC_API_KEY_INLINE).strip()
 MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "1900" if LOCAL_API else "48"))
 MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
 MAX_PARALLEL = max(1, int(os.environ.get("MAX_PARALLEL", "3")))
@@ -917,6 +924,126 @@ async def ig_api_fetch(url, workdir, prog):
     return {"files": [path], "info": {"title": "Instagram Reel"}, "height": None, "method": "ig-api"}
 
 
+def _pick_direct_url(data):
+    """API-র JSON রেসপন্স থেকে সরাসরি ভিডিও লিংক খুঁজে বের করে — বিভিন্ন API বিভিন্ন কী (key) ব্যবহার করে,
+    তাই পরিচিত সব ধরনের শেইপ (shape) এখানে চেক করা হয়।"""
+    if isinstance(data, str):
+        return data if data.startswith("http") else None
+    if not isinstance(data, dict):
+        return None
+
+    direct_keys = ("url", "download_url", "downloadUrl", "video_url", "videoUrl", "link", "video", "hd", "sd", "mp4")
+    for k in direct_keys:
+        v = data.get(k)
+        if isinstance(v, str) and v.startswith("http"):
+            return v
+
+    for container_key in ("data", "result", "response"):
+        inner = data.get(container_key)
+        found = _pick_direct_url(inner)
+        if found:
+            return found
+
+    for list_key in ("medias", "media", "formats", "links", "urls", "picker", "downloads"):
+        lst = data.get(list_key)
+        if isinstance(lst, list):
+            for item in lst:
+                if isinstance(item, str) and item.startswith("http"):
+                    return item
+                if isinstance(item, dict):
+                    for k in direct_keys:
+                        v = item.get(k)
+                        if isinstance(v, str) and v.startswith("http"):
+                            return v
+    return None
+
+
+def _pick_title(data, fallback="Video"):
+    if isinstance(data, dict):
+        for k in ("title", "caption", "description", "filename"):
+            v = data.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()[:150]
+        for container_key in ("data", "result", "response"):
+            inner = data.get(container_key)
+            if isinstance(inner, dict):
+                t = _pick_title(inner, None)
+                if t:
+                    return t
+    return fallback
+
+
+async def generic_api_fetch(url, platform, workdir, prog):
+    """বাইরের জেনারেল ভিডিও ডাউনলোড API (YouTube + Instagram) — প্রথমে এটা ট্রাই হয়, কাজ না করলে yt-dlp-তে ফলব্যাক হয়।
+    এন্ডপয়েন্ট: GENERIC_API + urlencode(ভিডিও লিংক)। রেসপন্স JSON (এর ভিতরে ডাউনলোড লিংক) অথবা সরাসরি ভিডিও বাইট — দুটোই সাপোর্টেড।"""
+    if not GENERIC_API:
+        return None
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+               "Accept": "application/json, video/*;q=0.8, */*;q=0.5"}
+    if GENERIC_API_KEY:
+        headers["Authorization"] = f"Bearer {GENERIC_API_KEY}"
+        headers["X-Api-Key"] = GENERIC_API_KEY
+
+    sep = "" if GENERIC_API.endswith("=") else ("&url=" if "?" in GENERIC_API else "?url=")
+    api_call_url = GENERIC_API + sep + quote(url, safe="")
+    timeout = aiohttp.ClientTimeout(total=90, sock_connect=20)
+
+    async with aiohttp.ClientSession(timeout=timeout) as sess:
+        async with sess.get(api_call_url, headers=headers) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Generic API {r.status}: {(await r.text())[:160]}")
+            ctype = r.headers.get("Content-Type", "").lower()
+
+            # কেস ১: API সরাসরি ভিডিও বাইট ফেরত দিচ্ছে
+            if "video" in ctype or "octet-stream" in ctype:
+                mo = re.search(r'filename="?([^";]+)"?', r.headers.get("Content-Disposition", ""))
+                name = re.sub(r"[^\w.\-]", "_", mo.group(1))[:80] if mo else f"{platform}.mp4"
+                path = os.path.join(workdir, name)
+                total = int(r.headers.get("Content-Length") or 0)
+                done = 0
+                with open(path, "wb") as f:
+                    async for chunk in r.content.iter_chunked(65536):
+                        done += len(chunk)
+                        if done > MAX_UPLOAD_BYTES:
+                            raise TooBig()
+                        f.write(chunk)
+                        prog["stage"] = "downloading"
+                        prog["pct"] = (done * 100 / total) if total else None
+                if done < 2048:
+                    raise RuntimeError("Generic API returned an empty file")
+                return {"files": [path], "info": {"title": f"{platform.title()}_Video"}, "height": None, "method": "generic-api"}
+
+            # কেস ২: API JSON রেসপন্স দিচ্ছে, যার ভিতরে আসল ভিডিও লিংক আছে
+            try:
+                data = await r.json(content_type=None)
+            except Exception:
+                raise RuntimeError("Generic API: unreadable response")
+
+    direct_url = _pick_direct_url(data)
+    if not direct_url:
+        raise RuntimeError("Generic API: no downloadable link in response")
+    title = _pick_title(data, fallback=f"{platform.title()}_Video")
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as sess:
+        async with sess.get(direct_url, headers={"User-Agent": "Mozilla/5.0"}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Generic API direct link {r.status}")
+            total = int(r.headers.get("Content-Length") or 0)
+            path = os.path.join(workdir, f"{platform}_{secrets.token_hex(4)}.mp4")
+            done = 0
+            with open(path, "wb") as f:
+                async for chunk in r.content.iter_chunked(1 << 16):
+                    done += len(chunk)
+                    if done > MAX_UPLOAD_BYTES:
+                        raise TooBig()
+                    f.write(chunk)
+                    prog["stage"] = "downloading"
+                    prog["pct"] = (done * 100 / total) if total else None
+    if done < 2048:
+        raise RuntimeError("Generic API returned an empty file")
+    return {"files": [path], "info": {"title": title}, "height": None, "method": "generic-api"}
+
+
 # ====================== downloader: Telegram side ======================
 ACTIVE = set()
 DL_SEM = None          # main() তে তৈরি হয় (event loop-এর ভিতরে)
@@ -1014,7 +1141,16 @@ async def do_download(bot, chat_id, user, url, platform, audio=False, reply_to=N
         async with DL_SEM:
             ticker = asyncio.create_task(_ticker(status, label_e, label, prog, stop))
             res, err = None, None
-            if platform == "instagram" and IG_API and not audio:
+            if platform in ("youtube", "instagram") and GENERIC_API and not audio:
+                try:
+                    res = await generic_api_fetch(url, platform, workdir, prog)
+                except TooBig as e:
+                    err = e
+                except Exception as e:
+                    log.info("Generic API failed, falling back: %s", str(e)[:200])
+                    _wipe(workdir)
+                    prog.clear()
+            if res is None and err is None and platform == "instagram" and IG_API and not audio:
                 try:
                     res = await ig_api_fetch(url, workdir, prog)
                 except TooBig as e:
@@ -1696,6 +1832,7 @@ def v_tools():
         f"📡 Proxy — <b>{'✅ set' if PROXY_URL else '— none'}</b>",
         f"🔁 Cobalt fallback — <b>{'✅ set' if COBALT_API else '— none'}</b>",
         f"📸 Instagram API — <b>{'✅ set' if IG_API else '— none'}</b>",
+        f"🌐 Generic API (YT+IG) — <b>{'✅ set' if GENERIC_API else '— none'}</b>",
         f"📦 Max upload — <b>{MAX_UPLOAD_MB:.0f} MB</b>{' (local API)' if LOCAL_API else ''}"))
     return txt, ikb([("🔄 Update yt-dlp", "tool:update", "primary"), ("🧪 Test link", "tool:test", "success")],
                     [("🍪 Upload cookies", "tool:cookies", "primary"), ("🗑 Delete cookies", "tool:delcookies", "danger")],
