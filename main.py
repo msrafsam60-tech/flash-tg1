@@ -20,8 +20,8 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
 #                              ★  CONFIG  ★
 #   এখানে সরাসরি বসিয়ে দিন — আলাদা .env বা Variables না দিলেও চলবে।
 # ============================================================================
-BOT_TOKEN_INLINE = "9078479426:AAFVes54xsH2n9nUpoMJY65_6Kzdza8yGs4"                 # যেমন: "123456:ABC-DEF..."
-OWNER_IDS_INLINE = [8639874063,6753121703]                 # যেমন: [123456789, 987654321]   ← মালিকদের Telegram numeric ID
+BOT_TOKEN_INLINE = "9243070674:AAHSj4Q_cSyQYwTAWoh8vMYBTme7K87DHNk"                 # যেমন: "123456:ABC-DEF..."
+OWNER_IDS_INLINE = [6753121703,8639874063]                 # যেমন: [123456789, 987654321]   ← মালিকদের Telegram numeric ID
 DEV_CONTACT_INLINE = "@Rafsanvai0"
 PROXY_INLINE = ""                     # optional, যেমন "http://user:pass@host:port" (YouTube/IG datacenter-IP block এড়াতে)
 COBALT_API_INLINE = ""                # optional fallback downloader (self-hosted cobalt API url)
@@ -924,38 +924,85 @@ async def ig_api_fetch(url, workdir, prog):
     return {"files": [path], "info": {"title": "Instagram Reel"}, "height": None, "method": "ig-api"}
 
 
-def _pick_direct_url(data):
-    """API-র JSON রেসপন্স থেকে সরাসরি ভিডিও লিংক খুঁজে বের করে — বিভিন্ন API বিভিন্ন কী (key) ব্যবহার করে,
-    তাই পরিচিত সব ধরনের শেইপ (shape) এখানে চেক করা হয়।"""
-    if isinstance(data, str):
-        return data if data.startswith("http") else None
-    if not isinstance(data, dict):
-        return None
+# কোয়ালিটি বোঝার জন্য পরিচিত শব্দ/লেবেল ও তাদের আনুমানিক স্কোর (উচ্চ স্কোর = ভালো কোয়ালিটি)
+_QUALITY_WORDS = (
+    ("4k", 2160), ("2160p", 2160), ("uhd", 2160),
+    ("1440p", 1440), ("2k", 1440),
+    ("1080p", 1080), ("fullhd", 1080), ("full_hd", 1080), ("full hd", 1080), ("fhd", 1080),
+    ("hdplay", 900), ("nowm", 850), ("no_watermark", 850), ("no watermark", 850),
+    ("hd", 720), ("720p", 720),
+    ("sd", 480), ("480p", 480),
+    ("360p", 360), ("240p", 240), ("144p", 144), ("lowest", 100), ("low", 150),
+)
 
-    direct_keys = ("url", "download_url", "downloadUrl", "video_url", "videoUrl", "link", "video", "hd", "sd", "mp4")
+
+def _quality_score(item, key_name=""):
+    """আইটেম/ফিল্ড-নেইম থেকে ভিডিওর কোয়ালিটি স্কোর অনুমান করে — সব candidate-এর মধ্যে সবচেয়ে ভালো
+    কোয়ালিটিরটা বেছে নেওয়ার জন্য ব্যবহার হয়। স্পষ্ট height/width নাম্বার পেলে সেটাই সরাসরি স্কোর হয়।"""
+    score = 0
+    texts = [str(key_name).lower()]
+    if isinstance(item, dict):
+        for k in ("quality", "label", "resolution", "name", "type", "format", "itag", "key"):
+            v = item.get(k)
+            if v is not None:
+                texts.append(str(v).lower())
+        for k in ("height", "width"):
+            v = item.get(k)
+            if isinstance(v, (int, float)) and v > 0:
+                score = max(score, int(v))
+    for t in texts:
+        m = re.search(r"(\d{3,4})\s*p\b", t)
+        if m:
+            score = max(score, int(m.group(1)))
+        for word, val in _QUALITY_WORDS:
+            if word in t:
+                score = max(score, val)
+    return score
+
+
+def _collect_candidates(data, key_name=""):
+    """JSON রেসপন্সের ভিতরে যত জায়গায় সম্ভাব্য ভিডিও-লিংক থাকতে পারে, সবগুলো (লিংক, কোয়ালিটি-স্কোর)
+    আকারে জোগাড় করে — বিভিন্ন API বিভিন্ন shape/key ব্যবহার করে বলে পুরো রেসপন্স রিকার্সিভলি স্ক্যান হয়।"""
+    out = []
+    if isinstance(data, str):
+        if data.startswith("http") and any(x in data.lower() for x in (
+                ".mp4", ".m3u8", ".mov", ".webm", ".mkv", "video", "download", "dl", "cdn", "media")):
+            out.append((data, _quality_score(None, key_name)))
+        return out
+    if isinstance(data, list):
+        for item in data:
+            out.extend(_collect_candidates(item, key_name))
+        return out
+    if not isinstance(data, dict):
+        return out
+
+    direct_keys = ("url", "download_url", "downloadUrl", "video_url", "videoUrl", "link", "video",
+                   "hd", "hdplay", "sd", "mp4", "nowm", "no_watermark", "play", "src", "file")
     for k in direct_keys:
         v = data.get(k)
         if isinstance(v, str) and v.startswith("http"):
-            return v
+            out.append((v, _quality_score(data, k)))
 
-    for container_key in ("data", "result", "response"):
+    for container_key in ("data", "result", "response", "medias", "media", "formats", "links",
+                           "urls", "picker", "downloads", "qualities", "variants", "sources", "videos"):
         inner = data.get(container_key)
-        found = _pick_direct_url(inner)
-        if found:
-            return found
+        if inner is not None:
+            out.extend(_collect_candidates(inner, container_key))
+    return out
 
-    for list_key in ("medias", "media", "formats", "links", "urls", "picker", "downloads"):
-        lst = data.get(list_key)
-        if isinstance(lst, list):
-            for item in lst:
-                if isinstance(item, str) and item.startswith("http"):
-                    return item
-                if isinstance(item, dict):
-                    for k in direct_keys:
-                        v = item.get(k)
-                        if isinstance(v, str) and v.startswith("http"):
-                            return v
-    return None
+
+def _pick_direct_url(data):
+    """সবগুলো candidate লিংকের মধ্যে থেকে সবচেয়ে বেশি কোয়ালিটি-স্কোরওয়ালা লিংকটা বেছে নেয়
+    (অর্থাৎ API যে সর্বোচ্চ কোয়ালিটি দিতে পারে, সেটাই নামানো হবে — প্রথম যেটা পাওয়া যায় সেটা না)।"""
+    candidates = _collect_candidates(data)
+    if not candidates:
+        return None
+    # একই লিংক একাধিকবার থাকলে ডুপ্লিকেট বাদ, সর্বোচ্চ স্কোর রেখে
+    best = {}
+    for link, score in candidates:
+        if link not in best or score > best[link]:
+            best[link] = score
+    return max(best.items(), key=lambda kv: kv[1])[0]
 
 
 def _pick_title(data, fallback="Video"):
@@ -986,7 +1033,7 @@ async def generic_api_fetch(url, platform, workdir, prog):
 
     sep = "" if GENERIC_API.endswith("=") else ("&url=" if "?" in GENERIC_API else "?url=")
     api_call_url = GENERIC_API + sep + quote(url, safe="")
-    timeout = aiohttp.ClientTimeout(total=90, sock_connect=20)
+    timeout = aiohttp.ClientTimeout(total=120, sock_connect=20)
 
     async with aiohttp.ClientSession(timeout=timeout) as sess:
         async with sess.get(api_call_url, headers=headers) as r:
@@ -1011,6 +1058,8 @@ async def generic_api_fetch(url, platform, workdir, prog):
                         prog["pct"] = (done * 100 / total) if total else None
                 if done < 2048:
                     raise RuntimeError("Generic API returned an empty file")
+                if total and done != total:
+                    raise RuntimeError(f"Generic API incomplete download ({done}/{total} bytes) — retrying via fallback")
                 return {"files": [path], "info": {"title": f"{platform.title()}_Video"}, "height": None, "method": "generic-api"}
 
             # কেস ২: API JSON রেসপন্স দিচ্ছে, যার ভিতরে আসল ভিডিও লিংক আছে
@@ -1024,7 +1073,7 @@ async def generic_api_fetch(url, platform, workdir, prog):
         raise RuntimeError("Generic API: no downloadable link in response")
     title = _pick_title(data, fallback=f"{platform.title()}_Video")
 
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as sess:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as sess:
         async with sess.get(direct_url, headers={"User-Agent": "Mozilla/5.0"}) as r:
             if r.status != 200:
                 raise RuntimeError(f"Generic API direct link {r.status}")
@@ -1041,6 +1090,8 @@ async def generic_api_fetch(url, platform, workdir, prog):
                     prog["pct"] = (done * 100 / total) if total else None
     if done < 2048:
         raise RuntimeError("Generic API returned an empty file")
+    if total and done != total:
+        raise RuntimeError(f"Generic API incomplete download ({done}/{total} bytes) — retrying via fallback")
     return {"files": [path], "info": {"title": title}, "height": None, "method": "generic-api"}
 
 
