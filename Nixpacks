@@ -3,4 +3,4 @@
 nixPkgs = ["...", "ffmpeg", "nodejs_20"]
 
 [start]
-cmd = "python bot.py"
+cmd = "python main.py"
